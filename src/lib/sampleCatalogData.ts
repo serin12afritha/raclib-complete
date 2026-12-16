@@ -3,7 +3,6 @@ import {
   DEFAULT_SHELVES,
   INITIAL_DEPARTMENTS,
   normalizeRollNumber,
-  rollToSyntheticAuthEmail,
   toFirestoreSafeId,
 } from './constants';
 
@@ -535,7 +534,6 @@ export function generate900SampleStudents(
         const rollNumber = `${dept.code}${admYear}-${serialStr}`;
         const rollNormalized = normalizeRollNumber(rollNumber);
         const docId = toFirestoreSafeId(rollNormalized);
-        const authEmail = rollToSyntheticAuthEmail(rollNumber);
 
         const isSampleBorrowedDemo = rollNormalized === 'AI&ML24-01';
         const firstName = isSampleBorrowedDemo
@@ -558,12 +556,13 @@ export function generate900SampleStudents(
           departmentName: dept.name,
           admissionYear: admYear,
           serialNumber: serialStr,
-          authEmail,
+          authEmail: '',
           collegeEmail: `${slug}@college.edu`,
           year: yearLabels[admYear],
           activationCode,
           activated: false,
           uid: '',
+          sessionProof: '',
           passwordHash: '',
           activeBorrowCount: isSampleBorrowedDemo ? 1 : 0,
           activeBorrowId: isSampleBorrowedDemo ? 'TX_SAMPLE_001' : '',

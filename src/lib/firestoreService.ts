@@ -16,19 +16,17 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  createUserWithEmailAndPassword,
-  deleteUser,
-  signInWithEmailAndPassword,
+  signInAnonymously,
   signOut,
   type User,
 } from 'firebase/auth';
 import {
   addDaysIso,
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+  computeSha256Hex,
   GENERATED_COVERS,
   INITIAL_DEPARTMENTS,
   normalizeRollNumber,
-  rollToSyntheticAuthEmail,
   todayIsoDate,
   toFirestoreSafeId,
 } from './constants';
@@ -42,6 +40,7 @@ import type {
   AdminActivityLog,
   AdminDirectoryEntry,
   AdminSessionRecord,
+  Announcement,
   AppNotification,
   Book,
   BorrowTransaction,
@@ -260,7 +259,7 @@ export async function resolveUserSession(user: User): Promise<AuthSessionState> 
     }
   }
 
-  // 4. Check users/{uid} for activated student profile (no email verification required for students)
+  // 4. Check users/{uid} for verified student Demo PIN session (no email verification required)
   try {
     const userSnap = await getDoc(doc(db, 'users', uid));
     if (userSnap.exists()) {
@@ -269,14 +268,12 @@ export async function resolveUserSession(user: User): Promise<AuthSessionState> 
         const stuSnap = await getDoc(doc(db, 'students', profile.studentDocId));
         if (stuSnap.exists()) {
           const stu = stuSnap.data() as StudentRecord;
-          const isPasswordIdentity = email.endsWith('@student.raclib.edu');
-          const matchesInternalIdentity = !isPasswordIdentity || stu.authEmail === email;
-          if (stu.activated && stu.uid === uid && stu.id === profile.studentDocId && matchesInternalIdentity) {
+          if (stu.activated && stu.uid === uid && stu.id === profile.studentDocId) {
             return {
               firebaseUser: user,
               role: 'student',
               displayName: stu.fullName,
-              email,
+              email: stu.collegeEmail || '',
               studentRecord: stu,
               userProfile: profile,
             };
@@ -378,7 +375,7 @@ async function resolveRollIndexOrExplain(rollNumber: string): Promise<StudentRol
       'Student directory has not been initialized in Firestore yet (0 student records seeded). Please sign in once as Admin / Super Admin to seed the 900 sample student records.'
     );
   }
-  throw new Error('Student not found');
+  throw new Error(`Roll number "${normalized}" not found. Check your roll number or contact the librarian.`);
 }
 
 async function upsertStudentUserProfile(params: {
@@ -414,160 +411,87 @@ async function upsertStudentUserProfile(params: {
   }
 }
 
-export async function activateStudentAccountWithCode(params: {
+export async function loginStudentWithDemoPin(params: {
   rollNumber: string;
-  activationCode: string;
-  password: string;
-  confirmPassword: string;
-  googleUser?: User | null;
+  demoPin: string;
 }): Promise<StudentRecord> {
   return runWithPendingStudentAuth(async () => {
     const normalized = normalizeRollNumber(params.rollNumber);
-    const code = params.activationCode.trim().toUpperCase();
+    const cleanPin = params.demoPin.trim().toUpperCase();
 
     if (!normalized) {
-      throw new Error('Please enter your college roll number.');
+      throw new Error('Please enter your College Roll Number.');
     }
-    if (!code) {
-      throw new Error('Please enter your unique activation code.');
-    }
-    if (params.password.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
-    }
-    if (params.password !== params.confirmPassword) {
-      throw new Error('Password and Confirm Password do not match.');
+    if (!cleanPin || cleanPin.length < 4) {
+      throw new Error('Please enter your Demo PIN (at least 4 characters, e.g. AIML-4821).');
     }
 
     const indexRecord = await resolveRollIndexOrExplain(normalized);
-    if (indexRecord.activated) {
-      throw new Error(
-        'This student account is already activated. Please go to "Already Registered? / Student Login" to sign in.'
-      );
-    }
-
     const studentDocId = indexRecord.id;
-    const syntheticEmail = rollToSyntheticAuthEmail(normalized);
 
-    let firebaseUser: User;
-    let createdNewAuthUser = false;
-
-    if (params.googleUser) {
-      firebaseUser = params.googleUser;
-    } else {
-      try {
-        const cred = await createUserWithEmailAndPassword(auth, syntheticEmail, params.password);
-        firebaseUser = cred.user;
-        createdNewAuthUser = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('operation-not-allowed') || msg.includes('configuration-not-found')) {
-          throw new Error(
-            'Student Roll Number + Password login requires enabling the Email/Password provider in Firebase Console (Authentication → Sign-in method → Email/Password).'
-          );
-        }
-        if (msg.includes('email-already-in-use')) {
-          // Recover only if the caller owns the password for an unactivated synthetic Auth account
-          try {
-            const cred = await signInWithEmailAndPassword(auth, syntheticEmail, params.password);
-            firebaseUser = cred.user;
-          } catch {
-            throw new Error(
-              `An authentication profile already exists for ${normalized}. If you previously attempted activation with a different password or forgot it, ask an administrator to reset your student activation.`
-            );
-          }
-        } else {
-          throw new Error(msg);
-        }
-      }
+    // Ensure a clean Anonymous Firebase Auth session without email or Google sign-in
+    if (auth.currentUser) {
+      await signOut(auth).catch(() => undefined);
     }
 
-    const cleanupOrphanAuthUser = async () => {
-      if (createdNewAuthUser) {
-        try {
-          await deleteUser(firebaseUser);
-        } catch {
-          // Ignore secondary cleanup error
-        }
-        try {
-          await signOut(auth);
-        } catch {
-          // Ignore secondary signOut error
-        }
-      }
-    };
-
-    let passwordHash = '';
+    let credUser: User;
     try {
-      const idToken = await firebaseUser.getIdToken();
-      const hashResp = await fetch('/api/auth/hash-password', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ password: params.password }),
-      });
-      const hashJson = (await hashResp.json()) as { passwordHash?: string; error?: string };
-      if (!hashResp.ok || !hashJson.passwordHash) {
-        throw new Error(hashJson.error || 'Could not secure your password on the server.');
-      }
-      passwordHash = hashJson.passwordHash;
+      const cred = await signInAnonymously(auth);
+      credUser = cred.user;
     } catch (err) {
-      await cleanupOrphanAuthUser();
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg.includes('operation-not-allowed') ||
+        msg.includes('admin-restricted-operation') ||
+        msg.includes('ADMIN_ONLY_OPERATION')
+      ) {
+        throw new Error(
+          'Student Demo PIN login requires enabling Anonymous Sign-In once in Firebase Console (Authentication → Sign-in method → Anonymous → Enable).'
+        );
+      }
+      throw new Error(msg);
     }
 
+    const sessionProof = await computeSha256Hex(`${cleanPin}:${credUser.uid}`);
     const studentRef = doc(db, 'students', studentDocId);
     const indexRef = doc(db, 'student_roll_index', studentDocId);
-    const userRef = doc(db, 'users', firebaseUser.uid);
-    const existingUserSnap = await getDoc(userRef).catch(() => null);
-    const profileEmail = params.googleUser
-      ? params.googleUser.email || ''
-      : syntheticEmail;
+    const userRef = doc(db, 'users', credUser.uid);
 
     const batch = writeBatch(db);
-    batch.update(studentRef, {
+    const studentPatch: Record<string, unknown> = {
       activated: true,
-      uid: firebaseUser.uid,
-      activationCode: code,
-      passwordHash,
-      activatedAt: serverTimestamp(),
+      uid: credUser.uid,
+      sessionProof,
+      activationCode: cleanPin,
       updatedAt: serverTimestamp(),
-    });
-    batch.update(indexRef, {
-      activated: true,
-      updatedAt: serverTimestamp(),
-    });
-
-    if (existingUserSnap?.exists()) {
-      batch.update(userRef, {
-        email: profileEmail,
-        displayName: normalized,
-        studentDocId,
-        rollNumber: normalized,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(userRef, {
-        uid: firebaseUser.uid,
-        role: 'student',
-        email: profileEmail,
-        displayName: normalized,
-        studentDocId,
-        rollNumber: normalized,
-        createdAt: serverTimestamp(),
+    };
+    if (!indexRecord.activated) {
+      studentPatch.activatedAt = serverTimestamp();
+      batch.update(indexRef, {
+        activated: true,
         updatedAt: serverTimestamp(),
       });
     }
+    batch.update(studentRef, studentPatch);
+    batch.set(userRef, {
+      uid: credUser.uid,
+      role: 'student',
+      email: '',
+      displayName: normalized,
+      studentDocId,
+      rollNumber: normalized,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
     try {
       await batch.commit();
     } catch (err) {
-      await cleanupOrphanAuthUser();
+      await signOut(auth).catch(() => undefined);
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) {
         throw new Error(
-          'Invalid activation code for this roll number, or this account has already been activated.'
+          `Invalid Demo PIN for ${normalized}. Check your PIN, try a sample account from Demo Accounts, or ask a librarian to reset your PIN.`
         );
       }
       handleFirestoreError(err, OperationType.UPDATE, `students/${studentDocId}`);
@@ -577,16 +501,18 @@ export async function activateStudentAccountWithCode(params: {
     try {
       stuSnap = await getDoc(studentRef);
     } catch (err) {
+      await signOut(auth).catch(() => undefined);
       handleFirestoreError(err, OperationType.GET, `students/${studentDocId}`);
     }
     if (!stuSnap.exists()) {
-      throw new Error('Student record could not be loaded after activation.');
+      await signOut(auth).catch(() => undefined);
+      throw new Error('Student profile record could not be loaded.');
     }
     const stuData = stuSnap.data() as StudentRecord;
 
     await upsertStudentUserProfile({
-      uid: firebaseUser.uid,
-      email: params.googleUser ? params.googleUser.email || stuData.collegeEmail || '' : syntheticEmail,
+      uid: credUser.uid,
+      email: stuData.collegeEmail || '',
       student: stuData,
     });
 
@@ -594,94 +520,34 @@ export async function activateStudentAccountWithCode(params: {
   });
 }
 
-export async function loginStudentWithRollPassword(params: {
-  rollNumber: string;
-  password: string;
-}): Promise<StudentRecord> {
-  return runWithPendingStudentAuth(async () => {
-    const normalized = normalizeRollNumber(params.rollNumber);
-    if (!normalized || !params.password) {
-      throw new Error('Enter both your college roll number and personal password.');
-    }
-
-    const indexRecord = await resolveRollIndexOrExplain(normalized);
-    if (!indexRecord.activated) {
-      throw new Error(
-        'This student account is not activated yet. Please use "First Time Here? / Activate Your Account" first.'
-      );
-    }
-
-    const syntheticEmail = rollToSyntheticAuthEmail(normalized);
-    let credUser: User;
-    try {
-      const cred = await signInWithEmailAndPassword(auth, syntheticEmail, params.password);
-      credUser = cred.user;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('operation-not-allowed') || msg.includes('configuration-not-found')) {
-        throw new Error(
-          'Student Roll Number + Password login requires enabling the Email/Password provider in Firebase Console (Authentication → Sign-in method → Email/Password).'
-        );
-      }
-      if (msg.includes('wrong-password') || msg.includes('invalid-credential') || msg.includes('user-not-found')) {
-        throw new Error(`Incorrect password for ${normalized}. Please check your password and try again.`);
-      }
-      throw new Error(msg);
-    }
-
-    // Strictly verify student record isolation matches this authenticated UID & roll number
-    let stuSnap;
-    try {
-      stuSnap = await getDoc(doc(db, 'students', indexRecord.id));
-    } catch (err) {
-      await signOut(auth);
-      handleFirestoreError(err, OperationType.GET, `students/${indexRecord.id}`);
-    }
-    if (!stuSnap.exists()) {
-      await signOut(auth);
-      throw new Error('Student profile record not found.');
-    }
-    const student = stuSnap.data() as StudentRecord;
-    if (!student.activated || student.uid !== credUser.uid || student.rollNormalized !== normalized) {
-      await signOut(auth);
-      throw new Error('Account ownership verification failed for this roll number.');
-    }
-
-    // Ensure users/{uid} profile exists for notification & borrowing rule verification
-    const userSnap = await getDoc(doc(db, 'users', credUser.uid)).catch(() => null);
-    if (!userSnap?.exists() || !userSnap.data()?.studentDocId) {
-      await upsertStudentUserProfile({
-        uid: credUser.uid,
-        email: syntheticEmail,
-        student,
-      });
-    }
-
-    return student;
-  });
-}
-
-export async function verifyStudentReturningPassword(params: {
-  user: User;
+export async function updateOwnStudentDemoPin(params: {
   student: StudentRecord;
-  password: string;
-}): Promise<boolean> {
-  if (!params.student.passwordHash) return false;
-  const idToken = await params.user.getIdToken();
-  const resp = await fetch('/api/auth/verify-password', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({
-      password: params.password,
-      passwordHash: params.student.passwordHash,
-    }),
-  });
-  if (!resp.ok) return false;
-  const data = (await resp.json()) as { valid?: boolean };
-  return Boolean(data.valid);
+  currentPin: string;
+  newPin: string;
+}): Promise<string> {
+  const currentUpper = params.currentPin.trim().toUpperCase();
+  const nextUpper = params.newPin.trim().toUpperCase();
+  if (currentUpper !== params.student.activationCode.trim().toUpperCase()) {
+    throw new Error('Current Demo PIN does not match your active PIN.');
+  }
+  if (!/^[A-Z0-9_-]{4,32}$/.test(nextUpper)) {
+    throw new Error('New Demo PIN must be 4–32 letters, numbers, underscores, or hyphens.');
+  }
+  const activeUid = auth.currentUser?.uid || params.student.uid;
+  if (!activeUid) {
+    throw new Error('Active session missing. Please sign in again.');
+  }
+  const newProof = await computeSha256Hex(`${nextUpper}:${activeUid}`);
+  try {
+    await updateDoc(doc(db, 'students', params.student.id), {
+      activationCode: nextUpper,
+      sessionProof: newProof,
+      updatedAt: serverTimestamp(),
+    });
+    return nextUpper;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `students/${params.student.id}`);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -821,6 +687,84 @@ export async function fetchAdminActivityLogs(): Promise<AdminActivityLog[]> {
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'admin_activity_logs');
+  }
+}
+
+export async function fetchAnnouncements(): Promise<Announcement[]> {
+  try {
+    const q = query(collection(db, 'announcements'), limit(50));
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => d.data() as Announcement);
+    return items.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const aSec = a.createdAt?.seconds ?? 0;
+      const bSec = b.createdAt?.seconds ?? 0;
+      return bSec - aSec;
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'announcements');
+  }
+}
+
+export async function saveAnnouncement(
+  announcement: Omit<Announcement, 'createdAt' | 'updatedAt'>,
+  isNew: boolean,
+  actor: { uid: string; email: string; name: string; role: 'admin' | 'super_admin' }
+): Promise<void> {
+  const ref = doc(db, 'announcements', announcement.id);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...announcement,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        title: announcement.title,
+        message: announcement.message,
+        category: announcement.category,
+        pinned: announcement.pinned,
+        active: announcement.active,
+        createdByName: announcement.createdByName,
+        createdByEmail: announcement.createdByEmail,
+        isSampleData: announcement.isSampleData,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await logAdminActivity({
+      actorUid: actor.uid,
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorRole: actor.role,
+      action: isNew ? 'CREATE_ANNOUNCEMENT' : 'UPDATE_ANNOUNCEMENT',
+      targetType: 'announcement',
+      targetId: announcement.id,
+      summary: `${isNew ? 'Posted' : 'Updated'} notice "${announcement.title}"`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, `announcements/${announcement.id}`);
+  }
+}
+
+export async function deleteAnnouncement(
+  announcement: Announcement,
+  actor: { uid: string; email: string; name: string; role: 'admin' | 'super_admin' }
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'announcements', announcement.id));
+    await logAdminActivity({
+      actorUid: actor.uid,
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorRole: actor.role,
+      action: 'DELETE_ANNOUNCEMENT',
+      targetType: 'announcement',
+      targetId: announcement.id,
+      summary: `Removed announcement "${announcement.title}"`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `announcements/${announcement.id}`);
   }
 }
 
@@ -1238,7 +1182,6 @@ export async function addSingleStudent(
 ): Promise<StudentRecord> {
   const normalized = normalizeRollNumber(student.rollNumber);
   const id = toFirestoreSafeId(normalized);
-  const authEmail = rollToSyntheticAuthEmail(normalized);
   const code = (student.activationCode || `RAC-${Math.random().toString(36).slice(2, 6).toUpperCase()}`).trim().toUpperCase();
   const payload = {
     id,
@@ -1249,12 +1192,13 @@ export async function addSingleStudent(
     departmentName: student.departmentName,
     admissionYear: '',
     serialNumber: '',
-    authEmail,
+    authEmail: '',
     collegeEmail: student.collegeEmail?.trim() || '',
     year: student.year?.trim() || 'II Year',
     activationCode: code,
     activated: false,
     uid: '',
+    sessionProof: '',
     passwordHash: '',
     activeBorrowCount: 0,
     activeBorrowId: '',
@@ -1352,12 +1296,13 @@ export async function importStudentsFromCsv(
         departmentName: dept ? dept.name : r.departmentName,
         admissionYear: '',
         serialNumber: '',
-        authEmail: rollToSyntheticAuthEmail(normalized),
+        authEmail: '',
         collegeEmail: r.collegeEmail || '',
         year: r.year || 'II Year',
         activationCode: r.activationCode,
         activated: false,
         uid: '',
+        sessionProof: '',
         passwordHash: '',
         activeBorrowCount: 0,
         activeBorrowId: '',
@@ -1433,7 +1378,7 @@ export async function updateStudentActivationCode(params: {
 }): Promise<void> {
   const cleanCode = params.newCode.trim().toUpperCase();
   if (!cleanCode || cleanCode.length < 4 || cleanCode.length > 32 || !/^[A-Z0-9_-]+$/.test(cleanCode)) {
-    throw new Error('Activation code must be 4–32 uppercase letters, numbers, or hyphens.');
+    throw new Error('Demo PIN must be 4–32 uppercase letters, numbers, or hyphens.');
   }
 
   const studentRef = doc(db, 'students', params.student.id);
@@ -1446,6 +1391,7 @@ export async function updateStudentActivationCode(params: {
         activationCode: cleanCode,
         activated: false,
         uid: '',
+        sessionProof: '',
         passwordHash: '',
         activatedAt: deleteField(),
         updatedAt: serverTimestamp(),
@@ -1467,12 +1413,12 @@ export async function updateStudentActivationCode(params: {
       actorEmail: params.actor.email,
       actorName: params.actor.name,
       actorRole: params.actor.role,
-      action: params.resetActivation ? 'RESET_STUDENT_ACTIVATION' : 'UPDATE_ACTIVATION_CODE',
+      action: params.resetActivation ? 'RESET_STUDENT_PIN' : 'UPDATE_DEMO_PIN',
       targetType: 'student',
       targetId: params.student.id,
       summary: params.resetActivation
-        ? `Reset activation and assigned fresh code to ${params.student.rollNumber}`
-        : `Assigned updated activation code to ${params.student.rollNumber}`,
+        ? `Reset demo login & assigned fresh PIN to ${params.student.rollNumber}`
+        : `Updated Demo PIN for ${params.student.rollNumber}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `students/${params.student.id}`);
@@ -1542,6 +1488,36 @@ export async function toggleAdminAccountStatus(
       targetType: 'admin',
       targetId: entry.id,
       summary: `${nextStatus === 'disabled' ? 'Disabled' : 'Reactivated'} admin account ${entry.name} (${entry.email})`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `admin_directory/${entry.id}`);
+  }
+}
+
+export async function recoverAdminDirectoryUid(
+  entry: AdminDirectoryEntry,
+  actor: { uid: string; email: string; name: string; role: 'admin' | 'super_admin' }
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admin_directory', entry.id), {
+      uid: '',
+      status: 'active',
+      updatedAt: serverTimestamp(),
+    });
+    if (entry.uid) {
+      batch.delete(doc(db, 'admins', entry.uid));
+    }
+    await batch.commit();
+    await logAdminActivity({
+      actorUid: actor.uid,
+      actorEmail: actor.email,
+      actorName: actor.name,
+      actorRole: actor.role,
+      action: 'RECOVER_ADMIN_ACCESS',
+      targetType: 'admin',
+      targetId: entry.id,
+      summary: `Cleared stale UID & reset admin sign-in binding for ${entry.name} (${entry.email})`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `admin_directory/${entry.id}`);
@@ -1670,12 +1646,13 @@ export async function seedSampleLibraryDataset(
     generate900SampleStudents(INITIAL_DEPARTMENTS);
 
   onProgress?.('Checking existing records for idempotent once-only seed...');
-  const [rackSnap, bookSnap, stuSnap, stuIndexSnap, txSnap] = await Promise.all([
+  const [rackSnap, bookSnap, stuSnap, stuIndexSnap, txSnap, annSnap] = await Promise.all([
     getDocs(query(collection(db, 'racks'), limit(200))),
     getDocs(query(collection(db, 'books'), limit(600))),
     getDocs(query(collection(db, 'students'), limit(2000))),
     getDocs(query(collection(db, 'student_roll_index'), limit(2000))),
     getDocs(query(collection(db, 'borrow_transactions'), where('id', '==', 'TX_SAMPLE_001'), limit(1))),
+    getDocs(query(collection(db, 'announcements'), limit(5))),
   ]);
 
   const existingRackIds = new Set(rackSnap.docs.map((d) => d.id));
@@ -1779,6 +1756,42 @@ export async function seedSampleLibraryDataset(
     );
   }
 
+  if (annSnap.empty) {
+    const sampleNotices: Array<Omit<Announcement, 'createdAt' | 'updatedAt'>> = [
+      {
+        id: 'ANN_SAMPLE_01',
+        title: 'Demo Notice: Extended Semester Reading Room Hours',
+        message: 'Sample announcement — The central reading hall remains open Monday to Saturday from 8:30 AM to 6:30 PM during university revision weeks.',
+        category: 'schedule',
+        pinned: true,
+        active: true,
+        createdByName: actor.name,
+        createdByEmail: actor.email,
+        isSampleData: true,
+      },
+      {
+        id: 'ANN_SAMPLE_02',
+        title: 'Demo Notice: AI & Data Science Reference Shelf Updated',
+        message: 'Sample announcement — New editions for AI & ML and Data Science are shelved in Racks AI&ML-R01 and DS-R01.',
+        category: 'new_arrivals',
+        pinned: false,
+        active: true,
+        createdByName: actor.name,
+        createdByEmail: actor.email,
+        isSampleData: true,
+      },
+    ];
+    for (const notice of sampleNotices) {
+      ops.push((b) =>
+        b.set(doc(db, 'announcements', notice.id), {
+          ...notice,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+  }
+
   const chunkSize = 350;
   const totalChunks = Math.max(1, Math.ceil(ops.length / chunkSize));
   for (let i = 0; i < ops.length; i += chunkSize) {
@@ -1835,6 +1848,7 @@ export async function clearSampleDataRecords(
 ): Promise<number> {
   const collectionsToPurge = [
     'borrow_transactions',
+    'announcements',
     'books',
     'racks',
     'students',

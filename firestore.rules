@@ -30,15 +30,15 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isStudentPasswordUser() {
+    function hasStudentProfileDoc() {
       return isSignedIn()
-        && request.auth.token.firebase.sign_in_provider == 'password'
-        && request.auth.token.email is string
-        && request.auth.token.email.matches('.*@student\\.raclib\\.edu$');
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student'
+        && 'studentDocId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function isAuthenticatedMember() {
-      return isVerifiedGoogleUser() || isStudentPasswordUser();
+      return isVerifiedGoogleUser() || hasStudentProfileDoc();
     }
 
     function isBootstrappedSuperAdmin() {
@@ -60,13 +60,6 @@ service cloud.firestore {
         hasActiveAdminDoc()
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin'
       );
-    }
-
-    function hasStudentProfileDoc() {
-      return isAuthenticatedMember()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student'
-        && 'studentDocId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function ownsStudentDocByProfile(studentDocId) {
@@ -155,14 +148,14 @@ service cloud.firestore {
     function isValidStudent(data) {
       return data.keys().hasAll([
           'id', 'rollNumber', 'rollNormalized', 'fullName', 'departmentId',
-          'departmentName', 'authEmail', 'activationCode', 'activated', 'uid',
+          'departmentName', 'activationCode', 'activated', 'uid',
           'activeBorrowCount', 'isSampleData', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'id', 'rollNumber', 'rollNormalized', 'fullName', 'departmentId',
           'departmentName', 'admissionYear', 'serialNumber', 'authEmail',
           'collegeEmail', 'year', 'activationCode', 'activated', 'uid',
-          'passwordHash', 'activeBorrowCount', 'activeBorrowId',
+          'sessionProof', 'passwordHash', 'activeBorrowCount', 'activeBorrowId',
           'isSampleData', 'activatedAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
@@ -173,12 +166,13 @@ service cloud.firestore {
         && data.departmentName is string && data.departmentName.size() >= 2 && data.departmentName.size() <= 140
         && isOptionalString(data, 'admissionYear', 16)
         && isOptionalString(data, 'serialNumber', 16)
-        && data.authEmail is string && data.authEmail.size() >= 5 && data.authEmail.size() <= 180
+        && isOptionalString(data, 'authEmail', 180)
         && isOptionalString(data, 'collegeEmail', 180)
         && isOptionalString(data, 'year', 24)
         && data.activationCode is string && data.activationCode.size() >= 4 && data.activationCode.size() <= 32
         && data.activated is bool
         && data.uid is string && data.uid.size() <= 128
+        && isOptionalString(data, 'sessionProof', 128)
         && isOptionalString(data, 'passwordHash', 256)
         && data.activeBorrowCount is int && data.activeBorrowCount >= 0 && data.activeBorrowCount <= 20
         && isOptionalString(data, 'activeBorrowId', 64)
@@ -338,6 +332,28 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'message', 'category', 'pinned', 'active',
+          'createdByName', 'createdByEmail', 'isSampleData', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'message', 'category', 'pinned', 'active',
+          'createdByName', 'createdByEmail', 'isSampleData', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 2 && data.message.size() <= 1000
+        && data.category in ['general', 'schedule', 'exam', 'new_arrivals']
+        && data.pinned is bool
+        && data.active is bool
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+        && data.createdByEmail is string && data.createdByEmail.size() <= 180
+        && data.isSampleData is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -407,7 +423,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isActiveAdmin() || (
-            isAuthenticatedMember()
+            isSignedIn()
             && existing().activated == false
             && incoming().activated == true
             && getAfter(/databases/$(database)/documents/students/$(studentId)).data.uid == request.auth.uid
@@ -417,12 +433,12 @@ service cloud.firestore {
       allow delete: if isValidId(studentId) && isSuperAdmin();
     }
 
-    // 5. Students (PII isolated: active admins or owning student UID only)
+    // 5. Students (PII isolated: active admins or owning student UID, or Demo PIN session proof claim)
     match /students/{studentId} {
       allow get: if isValidId(studentId) && (
-        isActiveAdmin() || (isAuthenticatedMember() && existing().uid == request.auth.uid)
+        isActiveAdmin() || (isSignedIn() && existing().uid == request.auth.uid)
       );
-      allow list: if isActiveAdmin() || (isAuthenticatedMember() && existing().uid == request.auth.uid);
+      allow list: if isActiveAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
       allow create: if isValidId(studentId) && isActiveAdmin()
         && isValidStudent(incoming())
         && incoming().id == studentId
@@ -433,28 +449,35 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isActiveAdmin() || (
-            isAuthenticatedMember()
-            && existing().activated == false
-            && existing().uid == ''
+          isActiveAdmin()
+          || (
+            isSignedIn()
             && incoming().activated == true
             && incoming().uid == request.auth.uid
             && incoming().activationCode == existing().activationCode
-            && (
-              (isStudentPasswordUser() && existing().authEmail == request.auth.token.email)
-              || isVerifiedGoogleUser()
-            )
-            && incoming().diff(existing()).affectedKeys().hasOnly(['activated', 'uid', 'passwordHash', 'activatedAt', 'updatedAt'])
+            && 'sessionProof' in incoming()
+            && incoming().sessionProof == hashing.sha256((existing().activationCode + ':' + request.auth.uid).toUtf8()).toHexString().lower()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activated', 'uid', 'sessionProof', 'activatedAt', 'updatedAt'])
+          )
+          || (
+            isAuthenticatedMember()
+            && existing().activated == true
+            && existing().uid == request.auth.uid
+            && incoming().uid == existing().uid
+            && incoming().activated == true
+            && incoming().activationCode.matches('^[A-Z0-9_\\-]{4,32}$')
+            && (!('sessionProof' in incoming()) || incoming().sessionProof == hashing.sha256((incoming().activationCode + ':' + request.auth.uid).toUtf8()).toHexString().lower())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activationCode', 'sessionProof', 'updatedAt'])
           )
         );
       allow delete: if isValidId(studentId) && isSuperAdmin();
     }
 
-    // 6. User Profiles (Own UID only or active Admin)
+    // 6. User Profiles (Own UID only or active Admin - avoid recursive reads on /users/{uid})
     match /users/{uid} {
-      allow get: if isValidId(uid) && (isActiveAdmin() || (isAuthenticatedMember() && uid == request.auth.uid));
+      allow get: if isValidId(uid) && (isActiveAdmin() || (isSignedIn() && uid == request.auth.uid));
       allow list: if isActiveAdmin();
-      allow create: if isValidId(uid) && isAuthenticatedMember()
+      allow create: if isValidId(uid) && isSignedIn()
         && isValidUserProfile(incoming(), uid)
         && uid == request.auth.uid
         && incoming().createdAt == request.time
@@ -474,7 +497,7 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/admins/$(uid))
           )
         );
-      allow update: if isValidId(uid) && isAuthenticatedMember()
+      allow update: if isValidId(uid) && isSignedIn()
         && isValidUserProfile(incoming(), uid)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -482,13 +505,19 @@ service cloud.firestore {
           isSuperAdmin() || (
             uid == request.auth.uid
             && incoming().role == existing().role
-            && (!('studentDocId' in existing()) || ('studentDocId' in incoming() && incoming().studentDocId == existing().studentDocId))
-            && (!('rollNumber' in existing()) || ('rollNumber' in incoming() && incoming().rollNumber == existing().rollNumber))
             && (
-              !('studentDocId' in incoming())
-              || (
-                isValidId(incoming().studentDocId)
+              (
+                incoming().role == 'student'
+                && 'studentDocId' in incoming()
+                && isValidId(incoming().studentDocId)
                 && getAfter(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.uid == uid
+                && getAfter(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.activated == true
+              )
+              || (
+                isVerifiedGoogleUser()
+                && incoming().role in ['admin', 'super_admin']
+                && (!('studentDocId' in existing()) || ('studentDocId' in incoming() && incoming().studentDocId == existing().studentDocId))
+                && (!('rollNumber' in existing()) || ('rollNumber' in incoming() && incoming().rollNumber == existing().rollNumber))
               )
             )
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'studentDocId', 'rollNumber', 'updatedAt'])
@@ -648,6 +677,23 @@ service cloud.firestore {
         && incoming().id == metaId
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(metaId) && isSuperAdmin();
+    }
+
+    // 14. Announcements
+    match /announcements/{annId} {
+      allow get: if isValidId(annId) && isAuthenticatedMember();
+      allow list: if isAuthenticatedMember();
+      allow create: if isValidId(annId) && isActiveAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().id == annId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(annId) && isActiveAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(annId) && isActiveAdmin();
     }
   }
 }

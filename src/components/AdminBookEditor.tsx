@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Check, ImageOff, Search, Upload, X } from 'lucide-react';
+import { Check, ImageOff, Link2, Search, Upload, X } from 'lucide-react';
+import { apiFetchJson } from '../lib/apiClient';
 import { auth } from '../lib/firebase';
-import { DEFAULT_SHELVES, toFirestoreSafeId } from '../lib/constants';
+import { DEFAULT_SHELVES, toFirestoreSafeId, validateHttpCoverUrl } from '../lib/constants';
 import { saveBook } from '../lib/firestoreService';
 import type { Book, BookAvailability, CoverCandidate, Department, Rack } from '../types';
 import { BookCover } from './BookCover';
@@ -57,6 +58,7 @@ export function AdminBookEditor({
 
   // Hybrid cover workflow: never store unconfirmed image URLs
   const [confirmedCoverUrl, setConfirmedCoverUrl] = useState(editingBook?.coverUrl || '');
+  const [customCoverUrlInput, setCustomCoverUrlInput] = useState(editingBook?.coverUrl || '');
   const [coverStatus, setCoverStatus] = useState<'confirmed' | 'placeholder'>(
     editingBook?.coverStatus || (editingBook?.coverUrl ? 'confirmed' : 'placeholder')
   );
@@ -89,7 +91,7 @@ export function AdminBookEditor({
     try {
       const token = await auth.currentUser?.getIdToken();
       if (!token) throw new Error('Authentication required.');
-      const res = await fetch('/api/books/search-cover', {
+      const res = await apiFetchJson<{ candidates?: CoverCandidate[] }>('/api/books/search-cover', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -97,10 +99,10 @@ export function AdminBookEditor({
         },
         body: JSON.stringify({ title, author, isbn }),
       });
-      const data = (await res.json()) as { candidates?: CoverCandidate[]; error?: string };
+      const data = res.data;
       if (!res.ok) throw new Error(data.error || 'Cover search failed.');
       if (!data.candidates || data.candidates.length === 0) {
-        setCoverMessage('No matching cover image found online. Upload an image from your computer or keep the default book placeholder.');
+        setCoverMessage('No matching cover image found online. Paste an HTTPS cover URL, upload from your computer, or keep the default placeholder.');
       } else {
         setCandidates(data.candidates);
         setCoverMessage('Select and confirm the exact matching cover below, or ignore if none match.');
@@ -109,6 +111,25 @@ export function AdminBookEditor({
       setCoverMessage(err instanceof Error ? err.message : 'Cover lookup error.');
     } finally {
       setCoverBusy(false);
+    }
+  };
+
+  const handleApplyCoverUrl = () => {
+    setCoverMessage('');
+    try {
+      const cleanUrl = validateHttpCoverUrl(customCoverUrlInput);
+      if (!cleanUrl) {
+        setConfirmedCoverUrl('');
+        setCoverStatus('placeholder');
+        setCoverMessage('Cleared cover URL; using default placeholder.');
+        return;
+      }
+      setConfirmedCoverUrl(cleanUrl);
+      setCoverStatus('confirmed');
+      setCandidates([]);
+      setCoverMessage('Confirmed cover image URL.');
+    } catch (err) {
+      setCoverMessage(err instanceof Error ? err.message : 'Invalid cover URL.');
     }
   };
 
@@ -137,7 +158,7 @@ export function AdminBookEditor({
       const token = await auth.currentUser?.getIdToken();
       if (!token) throw new Error('Authentication required.');
 
-      const res = await fetch('/api/uploads/cover', {
+      const res = await apiFetchJson<{ coverUrl?: string }>('/api/uploads/cover', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -148,11 +169,12 @@ export function AdminBookEditor({
           dataUrl,
         }),
       });
-      const data = (await res.json()) as { coverUrl?: string; error?: string };
+      const data = res.data;
       if (!res.ok || !data.coverUrl) {
         throw new Error(data.error || 'Image upload failed.');
       }
       setConfirmedCoverUrl(data.coverUrl);
+      setCustomCoverUrlInput(data.coverUrl);
       setCoverStatus('confirmed');
       setCandidates([]);
       setCoverMessage('Uploaded and confirmed custom cover image.');
@@ -507,11 +529,35 @@ export function AdminBookEditor({
               />
             </label>
 
+            <div className="pt-1 space-y-1.5">
+              <label className="block text-[11px] font-medium text-[#5C5142]">
+                Or paste HTTPS Cover Image URL
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  type="url"
+                  value={customCoverUrlInput}
+                  onChange={(e) => setCustomCoverUrlInput(e.target.value)}
+                  placeholder="https://covers.openlibrary.org/..."
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-lg"
+                />
+                <button
+                  type="button"
+                  onClick={handleApplyCoverUrl}
+                  className="px-2.5 py-1.5 text-xs font-medium bg-[#D6C8B2] text-[#343A25] border border-[#B7A78C] rounded-lg hover:bg-[#B7A78C]/70 inline-flex items-center gap-1 shrink-0"
+                >
+                  <Link2 className="w-3 h-3" />
+                  Apply
+                </button>
+              </div>
+            </div>
+
             {coverStatus === 'confirmed' && confirmedCoverUrl && (
               <button
                 type="button"
                 onClick={() => {
                   setConfirmedCoverUrl('');
+                  setCustomCoverUrlInput('');
                   setCoverStatus('placeholder');
                   setCoverMessage('Switched to default book placeholder.');
                 }}
@@ -548,6 +594,7 @@ export function AdminBookEditor({
                       type="button"
                       onClick={() => {
                         setConfirmedCoverUrl(cand.url);
+                        setCustomCoverUrlInput(cand.url);
                         setCoverStatus('confirmed');
                         setCandidates([]);
                         setCoverMessage('Cover confirmed by administrator.');

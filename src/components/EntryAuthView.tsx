@@ -1,13 +1,23 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { signInWithPopup, signOut } from 'firebase/auth';
-import { ArrowLeft, BookMarked, KeyRound, ShieldCheck, UserCheck, UserPlus } from 'lucide-react';
-import { auth, googleProvider } from '../lib/firebase';
-import { HERO_LIBRARY_IMAGE, normalizeRollNumber } from '../lib/constants';
 import {
-  activateStudentAccountWithCode,
-  loginStudentWithRollPassword,
-  type AuthSessionState,
-} from '../lib/firestoreService';
+  ArrowLeft,
+  BookMarked,
+  ChevronDown,
+  ChevronUp,
+  HelpCircle,
+  KeyRound,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import { apiFetchJson } from '../lib/apiClient';
+import { auth, googleProvider } from '../lib/firebase';
+import {
+  DEMO_STUDENT_ACCOUNTS,
+  HERO_LIBRARY_IMAGE,
+  normalizeRollNumber,
+} from '../lib/constants';
+import { loginStudentWithDemoPin, type AuthSessionState } from '../lib/firestoreService';
 
 interface EntryAuthViewProps {
   session: AuthSessionState | null;
@@ -17,7 +27,6 @@ interface EntryAuthViewProps {
 }
 
 type PortalChoice = 'choice' | 'student' | 'admin';
-type StudentAuthScreen = 'options' | 'activate' | 'login';
 
 export function EntryAuthView({
   session,
@@ -26,22 +35,41 @@ export function EntryAuthView({
   authNotice,
 }: EntryAuthViewProps) {
   const [selectedPortal, setSelectedPortal] = useState<PortalChoice>('choice');
-  const [studentScreen, setStudentScreen] = useState<StudentAuthScreen>('options');
 
-  // Student activation & login form fields
+  // Simplified Student Demo Login state
   const [rollNumber, setRollNumber] = useState('');
-  const [activationCode, setActivationCode] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [demoPin, setDemoPin] = useState('');
+  const [showDemoAccounts, setShowDemoAccounts] = useState(false);
+  const [showPinHelp, setShowPinHelp] = useState(false);
+
+  // Admin Demo Passcode Helper state (server-verified via env vars, optional alongside Google Sign-In)
+  const [showStaffPasscodeBox, setShowStaffPasscodeBox] = useState(false);
+  const [demoAdminConfigured, setDemoAdminConfigured] = useState<boolean | null>(null);
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPasscode, setStaffPasscode] = useState('');
+  const [staffVerifyMessage, setStaffVerifyMessage] = useState('');
+  const [showRecoveryGuide, setShowRecoveryGuide] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState('');
 
-  const resetStudentFormState = (screen: StudentAuthScreen = 'options') => {
-    setStudentScreen(screen);
-    setPassword('');
-    setConfirmPassword('');
-    setLocalError('');
-  };
+  useEffect(() => {
+    if (selectedPortal !== 'admin' || !showStaffPasscodeBox || demoAdminConfigured !== null) {
+      return;
+    }
+    let active = true;
+    void apiFetchJson<{ configured?: boolean }>('/api/auth/admin-demo-status').then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setDemoAdminConfigured(Boolean(res.data.configured));
+      } else {
+        setDemoAdminConfigured(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedPortal, showStaffPasscodeBox, demoAdminConfigured]);
 
   const handleGoogleAdminSignIn = async () => {
     setBusy(true);
@@ -51,21 +79,9 @@ export function EntryAuthView({
       await onSessionRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg.includes('popup-closed') ? 'Sign-in window was closed before completing.' : msg);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleOptionalGoogleStudentSignIn = async () => {
-    setBusy(true);
-    setLocalError('');
-    try {
-      await signInWithPopup(auth, googleProvider);
-      await onSessionRefresh();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const clean = msg.includes('popup-closed') ? 'Sign-in window was closed before completing.' : msg;
+      const clean = msg.includes('popup-closed')
+        ? 'Sign-in window was closed before completing.'
+        : msg;
       setLocalError(clean);
       onError(clean);
     } finally {
@@ -73,46 +89,42 @@ export function EntryAuthView({
     }
   };
 
-  const handleActivateStudentSubmit = async (e: React.FormEvent) => {
+  const handleVerifyDemoStaffPasscode = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError('');
-
-    const normalized = normalizeRollNumber(rollNumber);
-    if (!normalized) {
-      setLocalError('Please enter your College Roll Number.');
+    setStaffVerifyMessage('');
+    if (!staffEmail.trim() || !staffPasscode.trim()) {
+      setLocalError('Enter both staff email and demo passcode.');
       return;
     }
-    if (!activationCode.trim()) {
-      setLocalError('Please enter your unique Activation Code.');
-      return;
-    }
-    if (password.length < 6) {
-      setLocalError('Create Password must be at least 6 characters long.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setLocalError('Create Password and Confirm Password do not match.');
-      return;
-    }
-
     setBusy(true);
     try {
-      await activateStudentAccountWithCode({
-        rollNumber: normalized,
-        activationCode,
-        password,
-        confirmPassword,
-      });
-      await onSessionRefresh();
+      const res = await apiFetchJson<{ verified?: boolean; role?: string; email?: string }>(
+        '/api/auth/admin-demo-verify',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: staffEmail.trim(),
+            passcode: staffPasscode.trim(),
+          }),
+        }
+      );
+      if (!res.ok || !res.data.verified) {
+        setLocalError(res.data.error || 'Could not verify demo staff passcode.');
+        return;
+      }
+      setStaffVerifyMessage(
+        `Demo passcode verified for ${res.data.email} (${res.data.role === 'super_admin' ? 'Super Admin' : 'Admin'}). Click "Sign In with Google" above using this account to authorize database access.`
+      );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg);
+      setLocalError(err instanceof Error ? err.message : 'Unable to reach passcode verification API.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleExistingStudentLogin = async (e: React.FormEvent) => {
+  const handleStudentDemoLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError('');
 
@@ -121,16 +133,16 @@ export function EntryAuthView({
       setLocalError('Please enter your College Roll Number.');
       return;
     }
-    if (!password) {
-      setLocalError('Please enter your Password.');
+    if (!demoPin.trim()) {
+      setLocalError('Please enter your Demo PIN.');
       return;
     }
 
     setBusy(true);
     try {
-      await loginStudentWithRollPassword({
+      await loginStudentWithDemoPin({
         rollNumber: normalized,
-        password,
+        demoPin,
       });
       await onSessionRefresh();
     } catch (err) {
@@ -166,7 +178,7 @@ export function EntryAuthView({
                 type="button"
                 onClick={() => {
                   setSelectedPortal('choice');
-                  resetStudentFormState('options');
+                  setLocalError('');
                 }}
                 className="px-4 py-2 text-xs font-medium text-[#343A25] border border-[#B7A78C] rounded-xl hover:bg-[#D6C8B2]/60 transition-colors whitespace-nowrap shrink-0"
               >
@@ -211,9 +223,9 @@ export function EntryAuthView({
                   </p>
                 </div>
                 <div className="p-4 bg-[#EDE3D2]/80 border border-[#B7A78C]/50 rounded-xl space-y-1">
-                  <p className="font-semibold text-[#343A25]">Roll-Number Access</p>
+                  <p className="font-semibold text-[#343A25]">Instant Demo PIN Login</p>
                   <p className="text-xs leading-relaxed">
-                    First-time activation using unique college activation codes, personal password login, and loan history.
+                    Students sign in directly with College Roll Number and Demo PIN — no email verification or Google popup needed.
                   </p>
                 </div>
               </div>
@@ -260,7 +272,7 @@ export function EntryAuthView({
                 <button
                   type="button"
                   onClick={() => {
-                    resetStudentFormState('options');
+                    setLocalError('');
                     setSelectedPortal('student');
                   }}
                   className="text-left p-5 bg-[#EDE3D2]/70 border border-[#B7A78C]/70 rounded-2xl hover:border-[#343A25] hover:bg-[#D6C8B2]/60 transition-all flex items-start gap-4"
@@ -269,9 +281,9 @@ export function EntryAuthView({
                     <BookMarked className="w-5 h-5" />
                   </div>
                   <div className="space-y-1">
-                    <h3 className="font-display text-lg font-semibold text-[#343A25]">1. Student</h3>
+                    <h3 className="font-display text-lg font-semibold text-[#343A25]">1. Student Demo Login</h3>
                     <p className="text-xs text-[#5C5142] leading-relaxed">
-                      Activate your college roll number for first-time access or sign in to explore departments and track borrowed books.
+                      Sign in immediately using your College Roll Number and Demo PIN to browse books, locate shelves, and view loans.
                     </p>
                   </div>
                 </button>
@@ -290,7 +302,7 @@ export function EntryAuthView({
                   <div className="space-y-1">
                     <h3 className="font-display text-lg font-semibold text-[#343A25]">2. Admin / Librarian</h3>
                     <p className="text-xs text-[#5C5142] leading-relaxed">
-                      Manage books, copies, rack &amp; shelf layouts, student activation codes, issue/return circulation, and staff access.
+                      Manage books, copies, rack layouts, student Demo PINs, issue/return circulation, announcements, and staff access.
                     </p>
                   </div>
                 </button>
@@ -299,266 +311,160 @@ export function EntryAuthView({
           )}
 
           {selectedPortal === 'student' && (
-            <div className="space-y-6">
-              <div className="flex items-center justify-between gap-4">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (studentScreen !== 'options') {
-                      resetStudentFormState('options');
-                    } else {
-                      setSelectedPortal('choice');
-                      resetStudentFormState('options');
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 text-sm font-medium text-[#5C5142] hover:text-[#343A25]"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                  {studentScreen !== 'options' ? 'Student Options' : 'Back'}
-                </button>
-                <span className="text-xs font-medium tracking-wider uppercase text-[#5C5142]">
-                  RACLIB Student Portal
-                </span>
-              </div>
-
-              {/* Dedicated Student Options Screen (2 choices) */}
-              {studentScreen === 'options' && (
-                <div className="space-y-6">
-                  <div className="space-y-1.5">
-                    <h2 className="font-display text-2xl font-semibold text-[#343A25]">
-                      Student Access
-                    </h2>
-                    <p className="text-sm text-[#5C5142]">
-                      Choose whether you are activating your library account for the first time or logging into an existing account.
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-4">
-                    <button
-                      type="button"
-                      onClick={() => resetStudentFormState('activate')}
-                      className="text-left p-5 bg-[#EDE3D2]/75 border border-[#B7A78C]/80 rounded-2xl hover:border-[#343A25] hover:bg-[#D6C8B2]/60 transition-all flex items-start gap-4"
-                    >
-                      <div className="w-11 h-11 rounded-xl bg-[#343A25] text-[#EDE3D2] flex items-center justify-center shrink-0">
-                        <UserPlus className="w-5 h-5" />
-                      </div>
-                      <div className="space-y-1">
-                        <h3 className="font-display text-lg font-semibold text-[#343A25]">
-                          First Time Here? / Activate Your Account
-                        </h3>
-                        <p className="text-xs text-[#5C5142] leading-relaxed">
-                          Link your pre-registered college roll number using your unique Activation Code and create a personal password.
-                        </p>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => resetStudentFormState('login')}
-                      className="text-left p-5 bg-[#EDE3D2]/75 border border-[#B7A78C]/80 rounded-2xl hover:border-[#343A25] hover:bg-[#D6C8B2]/60 transition-all flex items-start gap-4"
-                    >
-                      <div className="w-11 h-11 rounded-xl bg-[#D6C8B2] border border-[#B7A78C] text-[#343A25] flex items-center justify-center shrink-0">
-                        <KeyRound className="w-5 h-5" />
-                      </div>
-                      <div className="space-y-1">
-                        <h3 className="font-display text-lg font-semibold text-[#343A25]">
-                          Already Registered? / Student Login
-                        </h3>
-                        <p className="text-xs text-[#5C5142] leading-relaxed">
-                          Sign in directly with your activated College Roll Number and personal password.
-                        </p>
-                      </div>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Option 1: First-Time Student Activation */}
-              {studentScreen === 'activate' && (
-                <div className="space-y-5">
-                  <div className="space-y-1.5">
-                    <h2 className="font-display text-2xl font-semibold text-[#343A25]">
-                      Activate Your Student Account
-                    </h2>
-                    <p className="text-sm text-[#5C5142]">
-                      Enter your pre-registered college roll number, unique activation code from the library, and create your password.
-                    </p>
-                  </div>
-
-                  {localError && (
-                    <div className="p-3.5 rounded-xl border border-[#B87A68] bg-[#F3E2DC] text-xs text-[#6E2A1E] leading-relaxed font-medium">
-                      {localError}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleActivateStudentSubmit} className="space-y-4">
-                    <div>
-                      <label className="block text-xs font-medium text-[#343A25] mb-1.5">
-                        College Roll Number
-                      </label>
-                      <input
-                        type="text"
-                        value={rollNumber}
-                        onChange={(e) => setRollNumber(e.target.value)}
-                        placeholder="e.g. TAM24-01, AI&ML24-01, N&D25-05"
-                        className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl text-[#232818] focus:outline-none focus:border-[#343A25] font-mono-code uppercase"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-[#343A25] mb-1.5">
-                        Activation Code
-                      </label>
-                      <input
-                        type="text"
-                        value={activationCode}
-                        onChange={(e) => setActivationCode(e.target.value)}
-                        placeholder="e.g. AIML-4821, ND-5519"
-                        className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl text-[#232818] focus:outline-none focus:border-[#343A25] font-mono-code uppercase"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                      <div>
-                        <label className="block text-xs font-medium text-[#343A25] mb-1.5">
-                          Create Password
-                        </label>
-                        <input
-                          type="password"
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          placeholder="Minimum 6 characters"
-                          className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl focus:outline-none focus:border-[#343A25]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-[#343A25] mb-1.5">
-                          Confirm Password
-                        </label>
-                        <input
-                          type="password"
-                          value={confirmPassword}
-                          onChange={(e) => setConfirmPassword(e.target.value)}
-                          placeholder="Re-enter password"
-                          className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl focus:outline-none focus:border-[#343A25]"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="w-full py-2.5 px-4 bg-[#343A25] text-[#EDE3D2] text-sm font-medium rounded-xl hover:bg-[#232818] disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-2"
-                    >
-                      <UserPlus className="w-4 h-4" />
-                      {busy ? 'Activating Account...' : 'Activate Account'}
-                    </button>
-                  </form>
-
-                  <div className="pt-2 border-t border-[#B7A78C]/40 flex items-center justify-between text-xs text-[#5C5142]">
-                    <span>Already activated your roll number?</span>
-                    <button
-                      type="button"
-                      onClick={() => resetStudentFormState('login')}
-                      className="font-semibold text-[#343A25] hover:underline"
-                    >
-                      Go to Student Login
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Option 2: Existing Student Login */}
-              {studentScreen === 'login' && (
-                <div className="space-y-5">
-                  <div className="space-y-1.5">
-                    <h2 className="font-display text-2xl font-semibold text-[#343A25]">
-                      Student Login
-                    </h2>
-                    <p className="text-sm text-[#5C5142]">
-                      Sign in with your activated college roll number and personal password.
-                    </p>
-                  </div>
-
-                  {localError && (
-                    <div className="p-3.5 rounded-xl border border-[#B87A68] bg-[#F3E2DC] text-xs text-[#6E2A1E] leading-relaxed font-medium">
-                      {localError}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleExistingStudentLogin} className="space-y-4">
-                    <div>
-                      <label className="block text-xs font-medium text-[#343A25] mb-1.5">
-                        College Roll Number
-                      </label>
-                      <input
-                        type="text"
-                        value={rollNumber}
-                        onChange={(e) => setRollNumber(e.target.value)}
-                        placeholder="e.g. TAM24-01, AI&ML24-01, N&D25-05"
-                        className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl text-[#232818] focus:outline-none focus:border-[#343A25] font-mono-code uppercase"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-[#343A25] mb-1.5">
-                        Password
-                      </label>
-                      <input
-                        type="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter your password"
-                        className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl focus:outline-none focus:border-[#343A25]"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="w-full py-2.5 px-4 bg-[#343A25] text-[#EDE3D2] text-sm font-medium rounded-xl hover:bg-[#232818] disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-2"
-                    >
-                      <KeyRound className="w-4 h-4" />
-                      {busy ? 'Signing In...' : 'Login'}
-                    </button>
-                  </form>
-
-                  <div className="pt-2 border-t border-[#B7A78C]/40 flex flex-wrap items-center justify-between gap-2 text-xs text-[#5C5142]">
-                    <span>First time using RACLIB?</span>
-                    <button
-                      type="button"
-                      onClick={() => resetStudentFormState('activate')}
-                      className="font-semibold text-[#343A25] hover:underline"
-                    >
-                      Activate Your Account
-                    </button>
-                  </div>
-
-                  <div className="text-center">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleOptionalGoogleStudentSignIn}
-                      className="inline-flex items-center gap-1.5 text-[11px] text-[#5C5142] hover:text-[#343A25] hover:underline disabled:opacity-50"
-                    >
-                      <UserCheck className="w-3.5 h-3.5" />
-                      Optional: Sign in with linked Google account
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {selectedPortal === 'admin' && (
-            <div className="space-y-6">
+            <div className="space-y-5">
               <div className="flex items-center justify-between gap-4">
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedPortal('choice');
                     setLocalError('');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-[#5C5142] hover:text-[#343A25]"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Back
+                </button>
+                <span className="text-xs font-medium tracking-wider uppercase text-[#5C5142]">
+                  RACLIB Student Portal
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <h2 className="font-display text-2xl font-semibold text-[#343A25]">
+                  Student Demo Login
+                </h2>
+                <p className="text-sm text-[#5C5142]">
+                  Enter your College Roll Number and Demo PIN. No email verification or Google login is needed.
+                </p>
+              </div>
+
+              {localError && (
+                <div className="p-3.5 rounded-xl border border-[#B87A68] bg-[#F3E2DC] text-xs text-[#6E2A1E] leading-relaxed font-medium">
+                  {localError}
+                </div>
+              )}
+
+              <form onSubmit={handleStudentDemoLogin} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1.5">
+                    College Roll Number
+                  </label>
+                  <input
+                    type="text"
+                    value={rollNumber}
+                    onChange={(e) => setRollNumber(e.target.value)}
+                    placeholder="e.g. AI&ML24-01, CS25-02, N&D25-05, TAM26-01"
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl text-[#232818] focus:outline-none focus:border-[#343A25] font-mono-code uppercase"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1.5">
+                    Demo PIN
+                  </label>
+                  <input
+                    type="text"
+                    value={demoPin}
+                    onChange={(e) => setDemoPin(e.target.value)}
+                    placeholder="e.g. AIML-4821, CS-7392"
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl text-[#232818] focus:outline-none focus:border-[#343A25] font-mono-code uppercase"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full py-2.5 px-4 bg-[#343A25] text-[#EDE3D2] text-sm font-medium rounded-xl hover:bg-[#232818] disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-2"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  {busy ? 'Signing Into Library...' : 'Login with Roll Number & Demo PIN'}
+                </button>
+              </form>
+
+              {/* Demo Accounts Quick-Fill Drawer */}
+              <div className="border border-[#B7A78C]/70 rounded-xl bg-[#EDE3D2]/55 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowDemoAccounts((v) => !v)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-[#343A25] hover:bg-[#D6C8B2]/40 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Demo Student Accounts (1-Click Fill)
+                  </span>
+                  {showDemoAccounts ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showDemoAccounts && (
+                  <div className="px-4 pb-3 pt-1 space-y-2 border-t border-[#B7A78C]/40">
+                    <p className="text-[11px] text-[#5C5142]">
+                      Sample accounts from the 900 pre-seeded student records (each student accesses only their own profile):
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {DEMO_STUDENT_ACCOUNTS.map((demo) => (
+                        <button
+                          key={demo.rollNumber}
+                          type="button"
+                          onClick={() => {
+                            setRollNumber(demo.rollNumber);
+                            setDemoPin(demo.demoPin);
+                            setLocalError('');
+                          }}
+                          className="text-left p-2.5 bg-[#F5EFE4] border border-[#B7A78C]/70 rounded-lg hover:border-[#343A25] transition-colors"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-code text-xs font-semibold text-[#343A25]">
+                              {demo.rollNumber}
+                            </span>
+                            <span className="font-mono-code text-[11px] text-[#5C5142]">
+                              {demo.demoPin}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#5C5142] mt-0.5 truncate">
+                            {demo.name} · {demo.department}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Forgot / Reset PIN Help */}
+              <div className="border border-[#B7A78C]/60 rounded-xl bg-[#F5EFE4]/70 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowPinHelp((v) => !v)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-medium text-[#5C5142] hover:text-[#343A25]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <HelpCircle className="w-3.5 h-3.5" />
+                    Forgot or need to reset your Demo PIN?
+                  </span>
+                  {showPinHelp ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showPinHelp && (
+                  <div className="px-4 pb-3 pt-1 text-xs text-[#5C5142] space-y-1.5 border-t border-[#B7A78C]/40">
+                    <p>
+                      <strong className="text-[#343A25]">In Student Portal:</strong> Once logged in, open <em>My Profile</em> to change your Demo PIN anytime.
+                    </p>
+                    <p>
+                      <strong className="text-[#343A25]">From Librarian Desk:</strong> Admins can view, customize, or reset any student&apos;s Demo PIN in <em>Admin Dashboard → Student Records</em>.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {selectedPortal === 'admin' && (
+            <div className="space-y-5">
+              <div className="flex items-center justify-between gap-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPortal('choice');
+                    setLocalError('');
+                    setStaffVerifyMessage('');
                   }}
                   className="inline-flex items-center gap-1.5 text-sm font-medium text-[#5C5142] hover:text-[#343A25]"
                 >
@@ -575,7 +481,7 @@ export function EntryAuthView({
                   Librarian &amp; Admin Sign In
                 </h2>
                 <p className="text-sm text-[#5C5142] leading-relaxed">
-                  Super Admins and authorized Librarians sign in securely with verified Google Authentication. All permissions are enforced server-side via Firestore Security Rules.
+                  Super Admins and authorized Librarians sign in with verified Google Authentication so database write permissions are strictly enforced.
                 </p>
               </div>
 
@@ -585,13 +491,19 @@ export function EntryAuthView({
                 </div>
               )}
 
+              {staffVerifyMessage && (
+                <div className="p-3.5 rounded-xl border border-[#343A25]/40 bg-[#E6EAD8] text-xs text-[#232818]">
+                  {staffVerifyMessage}
+                </div>
+              )}
+
               <div className="p-4 rounded-xl border border-[#B7A78C]/60 bg-[#EDE3D2]/70 space-y-2 text-xs text-[#5C5142]">
                 <p className="font-semibold text-[#343A25]">Role Hierarchy</p>
                 <p>
-                  <strong className="text-[#343A25]">Super Admin:</strong> Manages staff accounts, library settings, sample data controls, and full catalogue access.
+                  <strong className="text-[#343A25]">Super Admin:</strong> Manages staff accounts, library settings, sample data controls, announcements, and full catalogue access.
                 </p>
                 <p>
-                  <strong className="text-[#343A25]">Admin:</strong> Created individually by Super Admin. Adds books, confirms covers, manages student activation codes, and records issue/return circulation.
+                  <strong className="text-[#343A25]">Admin:</strong> Invited individually by Super Admin. Adds books, manages student Demo PINs, posts announcements, and records circulation.
                 </p>
               </div>
 
@@ -604,6 +516,78 @@ export function EntryAuthView({
                 <ShieldCheck className="w-4 h-4" />
                 {busy ? 'Verifying Administrator...' : 'Sign In with Google (Admin / Super Admin)'}
               </button>
+
+              {/* Optional Server-Verified Demo Staff Passcode Check */}
+              <div className="border border-[#B7A78C]/70 rounded-xl bg-[#EDE3D2]/50 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowStaffPasscodeBox((v) => !v)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-medium text-[#343A25] hover:bg-[#D6C8B2]/40 transition-colors"
+                >
+                  <span>Demo Staff Passcode Verification (Env-Configured)</span>
+                  {showStaffPasscodeBox ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showStaffPasscodeBox && (
+                  <div className="px-4 pb-4 pt-2 border-t border-[#B7A78C]/40 space-y-3">
+                    {demoAdminConfigured === false ? (
+                      <p className="text-[11px] text-[#5C5142] leading-relaxed">
+                        Optional server passcode verification is not configured yet. Configure{' '}
+                        <code className="font-mono-code">DEMO_SUPER_ADMIN_EMAIL</code> &amp;{' '}
+                        <code className="font-mono-code">DEMO_SUPER_ADMIN_PASSCODE</code> in environment variables, or use Google Sign-In directly above.
+                      </p>
+                    ) : (
+                      <form onSubmit={handleVerifyDemoStaffPasscode} className="space-y-2.5">
+                        <input
+                          type="email"
+                          value={staffEmail}
+                          onChange={(e) => setStaffEmail(e.target.value)}
+                          placeholder="Staff Google Email"
+                          className="w-full px-3 py-2 text-xs bg-[#F5EFE4] border border-[#B7A78C] rounded-lg"
+                        />
+                        <input
+                          type="password"
+                          value={staffPasscode}
+                          onChange={(e) => setStaffPasscode(e.target.value)}
+                          placeholder="Server Demo Passcode"
+                          className="w-full px-3 py-2 text-xs bg-[#F5EFE4] border border-[#B7A78C] rounded-lg"
+                        />
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="w-full py-2 text-xs font-medium bg-[#D6C8B2] text-[#343A25] rounded-lg hover:bg-[#B7A78C]/70"
+                        >
+                          Verify Staff Passcode
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Admin Recovery Guide */}
+              <div className="border border-[#B7A78C]/60 rounded-xl bg-[#F5EFE4]/70 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowRecoveryGuide((v) => !v)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-medium text-[#5C5142] hover:text-[#343A25]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <HelpCircle className="w-3.5 h-3.5" />
+                    Admin Account Recovery Guide
+                  </span>
+                  {showRecoveryGuide ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showRecoveryGuide && (
+                  <div className="px-4 pb-3 pt-1 text-xs text-[#5C5142] space-y-1 border-t border-[#B7A78C]/40 leading-relaxed">
+                    <p>
+                      <strong className="text-[#343A25]">1. Primary Super Admin:</strong> Always sign in with the bootstrapped Super Admin Google account.
+                    </p>
+                    <p>
+                      <strong className="text-[#343A25]">2. Locked or Disabled Librarian:</strong> Super Admin can open <em>Admin Management</em> to Reactivate or click <em>Recover UID</em> so the staff member can sign in again seamlessly.
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </section>

@@ -7,8 +7,13 @@ import {
   BookOpen,
   CheckCircle2,
   Clock,
+  Eye,
+  EyeOff,
+  KeyRound,
   MapPin,
+  Megaphone,
   Search,
+  User as UserIcon,
 } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import {
@@ -18,14 +23,24 @@ import {
   rankAndSortBooks,
 } from '../lib/constants';
 import {
+  fetchAnnouncements,
   fetchBooks,
   fetchDepartments,
+  fetchLibrarySettings,
   fetchStudentNotifications,
   fetchStudentTransactions,
   markNotificationRead,
+  updateOwnStudentDemoPin,
   type AuthSessionState,
 } from '../lib/firestoreService';
-import type { AppNotification, Book, BorrowTransaction, Department } from '../types';
+import type {
+  Announcement,
+  AppNotification,
+  Book,
+  BorrowTransaction,
+  Department,
+  LibrarySettings,
+} from '../types';
 import { AiAssistantWidget } from './AiAssistantWidget';
 import { BookCover } from './BookCover';
 
@@ -33,12 +48,22 @@ interface StudentPortalProps {
   session: AuthSessionState;
 }
 
-type StudentView = 'home' | 'catalogue' | 'detail' | 'borrowed' | 'reminders';
+type StudentView = 'home' | 'catalogue' | 'detail' | 'borrowed' | 'reminders' | 'profile';
 
 export function StudentPortal({ session }: StudentPortalProps) {
   const [view, setView] = useState<StudentView>('home');
   const [departments, setDepartments] = useState<Department[]>(INITIAL_DEPARTMENTS);
   const [books, setBooks] = useState<Book[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [settings, setSettings] = useState<LibrarySettings>({
+    id: 'config',
+    maxBorrowLimitPerStudent: 1,
+    defaultLoanDays: 14,
+    rackNamingPattern: 'DEPT-R01',
+    shelvesPerRack: 4,
+    estimatedTotalRacks: 50,
+    updatedBy: 'system',
+  });
   const [transactions, setTransactions] = useState<BorrowTransaction[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [loading, setLoading] = useState(true);
@@ -49,12 +74,29 @@ export function StudentPortal({ session }: StudentPortalProps) {
   const [selectedBook, setSelectedBook] = useState<Book | null>(null);
 
   const student = session.studentRecord;
+  const [activePinDisplay, setActivePinDisplay] = useState(student?.activationCode || '');
+  const [showPinValue, setShowPinValue] = useState(false);
+  const [currentPinInput, setCurrentPinInput] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [confirmNewPinInput, setConfirmNewPinInput] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState('');
+  const [pinSuccess, setPinSuccess] = useState('');
+
+  useEffect(() => {
+    setActivePinDisplay(student?.activationCode || '');
+  }, [student?.activationCode]);
 
   const loadData = async () => {
     setLoading(true);
     setLoadError('');
     try {
-      const [deptRows, bookRows] = await Promise.all([fetchDepartments(), fetchBooks()]);
+      const [deptRows, bookRows, annRows, cfg] = await Promise.all([
+        fetchDepartments(),
+        fetchBooks(),
+        fetchAnnouncements().catch(() => [] as Announcement[]),
+        fetchLibrarySettings().catch(() => settings),
+      ]);
       const fallbackImageById = new Map(INITIAL_DEPARTMENTS.map((d) => [d.id, d.imageUrl || '']));
       const mergedDepts =
         deptRows.length > 0
@@ -68,6 +110,8 @@ export function StudentPortal({ session }: StudentPortalProps) {
 
       setDepartments(mergedDepts);
       setBooks(bookRows);
+      setAnnouncements(annRows.filter((a) => a.active));
+      setSettings(cfg);
 
       if (student) {
         const [txRows, notifRows] = await Promise.all([
@@ -204,6 +248,15 @@ export function StudentPortal({ session }: StudentPortalProps) {
             >
               Reminders{reminderAlerts.length > 0 ? ` (${reminderAlerts.length})` : ''}
             </button>
+            <button
+              type="button"
+              onClick={() => setView('profile')}
+              className={`whitespace-nowrap shrink-0 transition-colors ${
+                view === 'profile' ? 'text-[#343A25] font-semibold underline underline-offset-4' : 'hover:text-[#343A25]'
+              }`}
+            >
+              My Profile
+            </button>
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -247,6 +300,13 @@ export function StudentPortal({ session }: StudentPortalProps) {
           >
             Reminders ({reminderAlerts.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setView('profile')}
+            className={`whitespace-nowrap shrink-0 ${view === 'profile' ? 'text-[#343A25] font-semibold underline underline-offset-4' : ''}`}
+          >
+            My Profile
+          </button>
         </div>
       </header>
 
@@ -263,7 +323,7 @@ export function StudentPortal({ session }: StudentPortalProps) {
           </div>
           <div className="flex items-center gap-4 text-xs text-[#5C5142] tabular-nums">
             <span>
-              Active Borrowed: <strong className="text-[#343A25]">{activeBorrows.length}</strong> / 1
+              Active Borrowed: <strong className="text-[#343A25]">{activeBorrows.length}</strong> / {settings.maxBorrowLimitPerStudent}
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -344,9 +404,40 @@ export function StudentPortal({ session }: StudentPortalProps) {
           </section>
         )}
 
-        {/* HOME VIEW: Explore Departments (2-column mobile square glass-like cards) */}
+        {/* HOME VIEW: Explore Departments + Active Library Announcements */}
         {view === 'home' && (
-          <section className="space-y-6">
+          <section className="space-y-8">
+            {announcements.length > 0 && (
+              <div className="bg-[#F5EFE4]/90 border border-[#B7A78C]/70 rounded-2xl p-5 space-y-3 shadow-sm">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Megaphone className="w-4 h-4 text-[#343A25]" />
+                    <h2 className="font-display text-base font-semibold text-[#343A25]">
+                      Library Announcements
+                    </h2>
+                  </div>
+                  <span className="text-[11px] font-medium text-[#5C5142]">
+                    {announcements.length} active notice{announcements.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {announcements.slice(0, 4).map((ann) => (
+                    <div
+                      key={ann.id}
+                      className="p-3.5 rounded-xl bg-[#EDE3D2]/70 border border-[#B7A78C]/50 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-[#5C5142]">
+                        <span>{ann.pinned ? 'Pinned Notice' : ann.category.replace('_', ' ')}</span>
+                        {ann.isSampleData && <span>DEMO</span>}
+                      </div>
+                      <p className="text-sm font-semibold text-[#343A25]">{ann.title}</p>
+                      <p className="text-xs text-[#5C5142] leading-relaxed">{ann.message}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div>
                 <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#343A25]">
@@ -694,7 +785,8 @@ export function StudentPortal({ session }: StudentPortalProps) {
               </h3>
               {activeBorrows.length === 0 ? (
                 <div className="bg-[#F5EFE4]/85 border border-[#B7A78C]/60 rounded-2xl p-6 text-sm text-[#5C5142]">
-                  You do not have any currently borrowed books. You may borrow up to 1 book at the RACLIB circulation desk.
+                  You do not have any currently borrowed books. You may borrow up to {settings.maxBorrowLimitPerStudent}{' '}
+                  {settings.maxBorrowLimitPerStudent === 1 ? 'book' : 'books'} at the RACLIB circulation desk.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-4">
@@ -852,6 +944,192 @@ export function StudentPortal({ session }: StudentPortalProps) {
                 </div>
               </div>
             )}
+            {announcements.length > 0 && (
+              <div className="space-y-3">
+                <h3 className="font-display text-lg font-semibold text-[#343A25]">
+                  Library Notices &amp; Updates
+                </h3>
+                <div className="space-y-3">
+                  {announcements.map((ann) => (
+                    <div
+                      key={ann.id}
+                      className="bg-[#F5EFE4]/90 border border-[#B7A78C]/70 rounded-2xl p-4 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#5C5142]">
+                        <span className="uppercase tracking-wider font-medium">
+                          {ann.pinned ? 'Pinned · ' : ''}{ann.category.replace('_', ' ')}
+                        </span>
+                        <span>{ann.createdByName}</span>
+                      </div>
+                      <h4 className="font-display text-base font-semibold text-[#343A25]">{ann.title}</h4>
+                      <p className="text-xs text-[#5C5142] leading-relaxed">{ann.message}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* MY PROFILE & DEMO PIN RESET */}
+        {view === 'profile' && student && (
+          <section className="space-y-6">
+            <div>
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#343A25]">
+                Student Profile &amp; Demo PIN
+              </h2>
+              <p className="text-sm text-[#5C5142] mt-1">
+                Verified college identity, circulation allowance, and self-service Demo PIN management.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7 bg-[#F5EFE4]/90 border border-[#B7A78C]/70 rounded-2xl p-6 space-y-5 shadow-sm">
+                <div className="flex items-center gap-3 pb-4 border-b border-[#B7A78C]/50">
+                  <div className="w-11 h-11 rounded-xl bg-[#343A25] text-[#EDE3D2] flex items-center justify-center shrink-0">
+                    <UserIcon className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-lg font-semibold text-[#343A25]">{student.fullName}</h3>
+                    <p className="text-xs font-mono-code text-[#5C5142]">{student.rollNumber}</p>
+                  </div>
+                </div>
+
+                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                  <div>
+                    <dt className="text-xs text-[#5C5142]">Department</dt>
+                    <dd className="font-medium text-[#232818] mt-0.5">{student.departmentName}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-[#5C5142]">Batch / Year</dt>
+                    <dd className="font-medium text-[#232818] mt-0.5">
+                      {student.year || (student.admissionYear ? `20${student.admissionYear} Batch` : 'College Student')}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-[#5C5142]">Account Status</dt>
+                    <dd className="font-medium text-[#343A25] mt-0.5">Active (Demo PIN Verified)</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-[#5C5142]">Borrowing Allowance</dt>
+                    <dd className="font-medium text-[#232818] mt-0.5 tabular-nums">
+                      {activeBorrows.length} of {settings.maxBorrowLimitPerStudent} active · {transactions.length} total loans
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-[#5C5142]">Active Demo PIN</dt>
+                    <dd className="mt-0.5 flex items-center gap-2">
+                      <span className="font-mono-code font-semibold text-[#343A25]">
+                        {showPinValue ? activePinDisplay : '••••••••'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowPinValue((v) => !v)}
+                        className="text-xs text-[#5C5142] hover:text-[#343A25] inline-flex items-center gap-1"
+                      >
+                        {showPinValue ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showPinValue ? 'Hide' : 'Show'}
+                      </button>
+                    </dd>
+                  </div>
+                  {student.collegeEmail && (
+                    <div>
+                      <dt className="text-xs text-[#5C5142]">College Contact</dt>
+                      <dd className="text-[#232818] mt-0.5 break-all">{student.collegeEmail}</dd>
+                    </div>
+                  )}
+                </dl>
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setPinError('');
+                  setPinSuccess('');
+                  if (newPinInput.trim().toUpperCase() !== confirmNewPinInput.trim().toUpperCase()) {
+                    setPinError('New Demo PIN and Confirm Demo PIN do not match.');
+                    return;
+                  }
+                  setPinBusy(true);
+                  try {
+                    const updatedPin = await updateOwnStudentDemoPin({
+                      student: { ...student, activationCode: activePinDisplay },
+                      currentPin: currentPinInput,
+                      newPin: newPinInput,
+                    });
+                    setActivePinDisplay(updatedPin);
+                    setCurrentPinInput('');
+                    setNewPinInput('');
+                    setConfirmNewPinInput('');
+                    setPinSuccess(`Your Demo PIN has been updated to ${updatedPin}.`);
+                  } catch (err) {
+                    setPinError(err instanceof Error ? err.message : 'Unable to update Demo PIN.');
+                  } finally {
+                    setPinBusy(false);
+                  }
+                }}
+                className="lg:col-span-5 bg-[#F5EFE4]/90 border border-[#B7A78C]/70 rounded-2xl p-6 space-y-4 shadow-sm h-fit"
+              >
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[#343A25]" />
+                  <h3 className="font-display text-base font-semibold text-[#343A25]">
+                    Change / Reset Demo PIN
+                  </h3>
+                </div>
+                <p className="text-xs text-[#5C5142]">
+                  Set a memorable 4–32 character Demo PIN (letters, numbers, or hyphens) for quick logins.
+                </p>
+
+                {pinError && (
+                  <div className="p-3 rounded-xl border border-[#B87A68] bg-[#F3E2DC] text-xs text-[#6E2A1E]">
+                    {pinError}
+                  </div>
+                )}
+                {pinSuccess && (
+                  <div className="p-3 rounded-xl border border-[#343A25]/40 bg-[#E6EAD8] text-xs text-[#232818]">
+                    {pinSuccess}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1">Current Demo PIN</label>
+                  <input
+                    type="text"
+                    value={currentPinInput}
+                    onChange={(e) => setCurrentPinInput(e.target.value)}
+                    placeholder="Enter current PIN"
+                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl font-mono-code uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1">New Demo PIN</label>
+                  <input
+                    type="text"
+                    value={newPinInput}
+                    onChange={(e) => setNewPinInput(e.target.value)}
+                    placeholder="e.g. DEMO-2026"
+                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl font-mono-code uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1">Confirm New Demo PIN</label>
+                  <input
+                    type="text"
+                    value={confirmNewPinInput}
+                    onChange={(e) => setConfirmNewPinInput(e.target.value)}
+                    placeholder="Re-enter new PIN"
+                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl font-mono-code uppercase"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={pinBusy}
+                  className="w-full py-2.5 text-xs font-medium bg-[#343A25] text-[#EDE3D2] rounded-xl hover:bg-[#232818] disabled:opacity-50"
+                >
+                  {pinBusy ? 'Updating PIN...' : 'Update My Demo PIN'}
+                </button>
+              </form>
+            </div>
           </section>
         )}
       </main>

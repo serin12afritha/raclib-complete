@@ -179,15 +179,36 @@ export function normalizeRollNumber(roll: string): string {
   return roll.trim().toUpperCase().replace(/\s+/g, '');
 }
 
-export function rollToSyntheticAuthEmail(roll: string): string {
-  const safe = roll
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '')
-    .replace(/&/g, '_and_')
-    .replace(/[^a-z0-9_-]/g, '');
-  return `${safe || 'student'}@student.raclib.edu`;
+export async function computeSha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .toLowerCase();
 }
+
+export function validateHttpCoverUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Cover URL must start with https:// or http://.');
+    }
+    return parsed.toString();
+  } catch {
+    throw new Error('Please enter a valid cover image URL starting with https://.');
+  }
+}
+
+export const DEMO_STUDENT_ACCOUNTS = [
+  { rollNumber: 'AI&ML24-01', demoPin: 'AIML-4821', name: 'Ananya Krishnan', department: 'AI & ML' },
+  { rollNumber: 'CS25-02', demoPin: 'CS-7392', name: 'Karthik Subramanian', department: 'Computer Science' },
+  { rollNumber: 'N&D25-05', demoPin: 'ND-5519', name: 'Meera Natarajan', department: 'Nutrition & Dietetics' },
+  { rollNumber: 'TAM26-01', demoPin: 'TAM-3014', name: 'Aravindhan Selvam', department: 'Tamil' },
+] as const;
 
 export function todayIsoDate(): string {
   const now = new Date();
@@ -388,7 +409,7 @@ export function parseStudentCsv(csvText: string): { rows: ParsedCsvStudent[]; er
   return { rows, errors };
 }
 
-export const SAMPLE_STUDENT_CSV_TEMPLATE = `rollNumber,fullName,department,collegeEmail,year,activationCode
+export const SAMPLE_STUDENT_CSV_TEMPLATE = `rollNumber,fullName,department,collegeEmail,year,demoPin
 AI&ML24-01,Ananya Krishnan,AI & ML,ananya.aiml24@college.edu,III Year,AIML-4821
 CS25-02,Karthik Subramanian,Computer Science,karthik.cs25@college.edu,II Year,CS-7392
 N&D25-05,Meera Natarajan,Nutrition & Dietetics,meera.nd25@college.edu,II Year,ND-5519

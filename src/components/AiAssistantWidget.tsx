@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Bot, Send, X } from 'lucide-react';
+import { apiFetchJson } from '../lib/apiClient';
 import { auth } from '../lib/firebase';
 import type { Book } from '../types';
 
@@ -69,7 +70,10 @@ export function AiAssistantWidget({ books, onSelectBook }: AiAssistantWidgetProp
         description: b.description || '',
       }));
 
-      const res = await fetch('/api/ai/discover', {
+      const res = await apiFetchJson<{
+        answer?: string;
+        recommendedBookIds?: string[];
+      }>('/api/ai/discover', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -81,12 +85,7 @@ export function AiAssistantWidget({ books, onSelectBook }: AiAssistantWidgetProp
         }),
       });
 
-      const data = (await res.json()) as {
-        answer?: string;
-        recommendedBookIds?: string[];
-        error?: string;
-      };
-
+      const data = res.data;
       if (!res.ok) {
         throw new Error(data.error || 'AI Assistant could not answer right now.');
       }

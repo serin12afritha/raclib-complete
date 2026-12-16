@@ -15,9 +15,13 @@ import {
   KeyRound,
   Layers,
   LayoutDashboard,
+  Megaphone,
   Menu,
+  Pencil,
   RefreshCw,
+  RotateCcw,
   Shield,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -38,12 +42,14 @@ import {
   addSingleStudent,
   clearSampleDataRecords,
   createAdminAccount,
+  deleteAnnouncement,
   deleteBook,
   ensureInitialSeedOnce,
   fetchAdminActivityLogs,
   fetchAdminDirectory,
   fetchAllBorrowTransactions,
   fetchAllStudents,
+  fetchAnnouncements,
   fetchBooks,
   fetchDepartments,
   fetchLibrarySettings,
@@ -51,7 +57,9 @@ import {
   generateUniqueActivationCode,
   importStudentsFromCsv,
   issueBookTransaction,
+  recoverAdminDirectoryUid,
   returnBookTransaction,
+  saveAnnouncement,
   saveDepartment,
   saveRack,
   seedSampleLibraryDataset,
@@ -63,6 +71,8 @@ import {
 import type {
   AdminActivityLog,
   AdminDirectoryEntry,
+  Announcement,
+  AnnouncementCategory,
   Book,
   BorrowTransaction,
   Department,
@@ -84,6 +94,7 @@ type AdminNavSection =
   | 'borrowed_books'
   | 'overdue_books'
   | 'students'
+  | 'announcements'
   | 'admin_management'
   | 'activity_history';
 
@@ -109,6 +120,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
   const [students, setStudents] = useState<StudentRecord[]>([]);
   const [transactions, setTransactions] = useState<BorrowTransaction[]>([]);
   const [adminDirectory, setAdminDirectory] = useState<AdminDirectoryEntry[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [logs, setLogs] = useState<AdminActivityLog[]>([]);
   const [settings, setSettings] = useState<LibrarySettings>({
     id: 'config',
@@ -145,19 +157,29 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
   const [returnRollInput, setReturnRollInput] = useState('');
   const [returnDate, setReturnDate] = useState(todayIsoDate());
 
-  // Department form state
+  // Department form state (add or edit)
+  const [editingDept, setEditingDept] = useState<Department | null>(null);
   const [deptName, setDeptName] = useState('');
   const [deptCode, setDeptCode] = useState('');
   const [deptOrder, setDeptOrder] = useState(16);
   const [deptDesc, setDeptDesc] = useState('');
 
-  // Rack form state
+  // Rack form state (add or edit)
+  const [editingRack, setEditingRack] = useState<Rack | null>(null);
   const [rackCode, setRackCode] = useState('');
   const [rackDeptId, setRackDeptId] = useState('dept-01');
   const [rackShelvesText, setRackShelvesText] = useState('S1, S2, S3, S4');
   const [rackNotes, setRackNotes] = useState('');
 
-  // Student filter, activation code management, single-add & CSV import state
+  // Announcement form state
+  const [editingAnn, setEditingAnn] = useState<Announcement | null>(null);
+  const [annTitle, setAnnTitle] = useState('');
+  const [annMessage, setAnnMessage] = useState('');
+  const [annCategory, setAnnCategory] = useState<AnnouncementCategory>('general');
+  const [annPinned, setAnnPinned] = useState(false);
+  const [annActive, setAnnActive] = useState(true);
+
+  // Student filter, Demo PIN management, single-add & CSV import state
   const [studentQuery, setStudentQuery] = useState('');
   const [studentDeptFilter, setStudentDeptFilter] = useState('all');
   const [studentYearFilter, setStudentYearFilter] = useState('all');
@@ -171,6 +193,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
   const [newStuDeptId, setNewStuDeptId] = useState('dept-12');
   const [newStuEmail, setNewStuEmail] = useState('');
   const [newStuYear, setNewStuYear] = useState('II Year');
+  const [newStuCustomPin, setNewStuCustomPin] = useState('');
   const [csvText, setCsvText] = useState('');
   const [csvPreviewCount, setCsvPreviewCount] = useState<number | null>(null);
 
@@ -191,12 +214,13 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
         );
       }
 
-      const [deptRows, rackRows, bookRows, stuRows, txRows, logRows, cfg] = await Promise.all([
+      const [deptRows, rackRows, bookRows, stuRows, txRows, annRows, logRows, cfg] = await Promise.all([
         fetchDepartments(),
         fetchRacks(),
         fetchBooks(),
         fetchAllStudents(),
         fetchAllBorrowTransactions(),
+        fetchAnnouncements().catch(() => [] as Announcement[]),
         fetchAdminActivityLogs(),
         fetchLibrarySettings(),
       ]);
@@ -205,6 +229,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
       setBooks(bookRows);
       setStudents(stuRows);
       setTransactions(txRows);
+      setAnnouncements(annRows);
       setLogs(logRows);
       setSettings(cfg);
       setIssueDuration(cfg.defaultLoanDays);
@@ -440,7 +465,8 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
     setBusyAction(true);
     setBannerError('');
     try {
-      const id = toFirestoreSafeId(`dept-${String(deptOrder).padStart(2, '0')}-${deptCode}`);
+      const isNew = !editingDept;
+      const id = editingDept?.id || toFirestoreSafeId(`dept-${String(deptOrder).padStart(2, '0')}-${deptCode}`);
       await saveDepartment(
         {
           id,
@@ -448,15 +474,18 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
           name: deptName.trim(),
           code: deptCode.trim().toUpperCase(),
           description: deptDesc.trim(),
-          isSampleData: false,
+          imageUrl: editingDept?.imageUrl || '',
+          isSampleData: editingDept?.isSampleData ?? false,
         },
-        true,
+        isNew,
         actor
       );
+      setEditingDept(null);
       setDeptName('');
       setDeptCode('');
       setDeptDesc('');
-      setBannerSuccess('Department saved.');
+      setDeptOrder(departments.length + 2);
+      setBannerSuccess(isNew ? 'Department saved.' : 'Department updated.');
       await refreshAll();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Could not save department.');
@@ -477,7 +506,8 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
     setBusyAction(true);
     setBannerError('');
     try {
-      const id = toFirestoreSafeId(rackCode);
+      const isNew = !editingRack;
+      const id = editingRack?.id || toFirestoreSafeId(rackCode);
       await saveRack(
         {
           id,
@@ -487,17 +517,57 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
           shelfCount: shelves.length || 4,
           shelves: shelves.length ? shelves : DEFAULT_SHELVES,
           notes: rackNotes.trim(),
-          isSampleData: false,
+          isSampleData: editingRack?.isSampleData ?? false,
         },
-        true,
+        isNew,
         actor
       );
+      setEditingRack(null);
       setRackCode('');
       setRackNotes('');
-      setBannerSuccess(`Rack ${rackCode.toUpperCase()} configured.`);
+      setRackShelvesText('S1, S2, S3, S4');
+      setBannerSuccess(isNew ? `Rack ${rackCode.toUpperCase()} configured.` : `Rack ${rackCode.toUpperCase()} updated.`);
       await refreshAll();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Could not save rack.');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSaveAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!annTitle.trim() || !annMessage.trim()) return;
+    setBusyAction(true);
+    setBannerError('');
+    try {
+      const isNew = !editingAnn;
+      const id = editingAnn?.id || `ANN_${Date.now()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+      await saveAnnouncement(
+        {
+          id,
+          title: annTitle.trim(),
+          message: annMessage.trim(),
+          category: annCategory,
+          pinned: annPinned,
+          active: annActive,
+          createdByName: actor.name,
+          createdByEmail: actor.email,
+          isSampleData: false,
+        },
+        isNew,
+        actor
+      );
+      setEditingAnn(null);
+      setAnnTitle('');
+      setAnnMessage('');
+      setAnnCategory('general');
+      setAnnPinned(false);
+      setAnnActive(true);
+      setBannerSuccess(isNew ? 'Library announcement published.' : 'Announcement updated.');
+      await refreshAll();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Could not save announcement.');
     } finally {
       setBusyAction(false);
     }
@@ -508,7 +578,9 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
     if (!newStuRoll.trim() || !newStuName.trim()) return;
     const dept = departments.find((d) => d.id === newStuDeptId);
     const existingCodes = new Set(students.map((st) => st.activationCode.toUpperCase()));
-    const generatedCode = generateUniqueActivationCode(existingCodes, dept?.code || 'RAC');
+    const chosenPin = newStuCustomPin.trim()
+      ? newStuCustomPin.trim().toUpperCase()
+      : generateUniqueActivationCode(existingCodes, dept?.code || 'RAC');
     setBusyAction(true);
     setBannerError('');
     try {
@@ -520,15 +592,16 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
           departmentName: dept?.name || 'General',
           collegeEmail: newStuEmail.trim(),
           year: newStuYear.trim(),
-          activationCode: generatedCode,
+          activationCode: chosenPin,
           isSampleData: false,
         },
         actor
       );
-      setBannerSuccess(`Student ${created.rollNumber} registered in RACLIB (Activation Code: ${created.activationCode}).`);
+      setBannerSuccess(`Student ${created.rollNumber} registered in RACLIB (Demo PIN: ${created.activationCode}).`);
       setNewStuRoll('');
       setNewStuName('');
       setNewStuEmail('');
+      setNewStuCustomPin('');
       await refreshAll();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Could not add student.');
@@ -557,12 +630,12 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
       setEditingCodeStudentId(null);
       setBannerSuccess(
         resetActivation
-          ? `Reset activation for ${student.rollNumber} and assigned new code: ${nextCode}`
-          : `Assigned new unique activation code for ${student.rollNumber}: ${nextCode}`
+          ? `Reset demo login for ${student.rollNumber} and assigned new Demo PIN: ${nextCode}`
+          : `Assigned new Demo PIN for ${student.rollNumber}: ${nextCode}`
       );
       await refreshAll();
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Could not update activation code.');
+      setBannerError(err instanceof Error ? err.message : 'Could not update Demo PIN.');
     } finally {
       setBusyAction(false);
     }
@@ -571,13 +644,6 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
   const handleAssignCustomCode = async (student: StudentRecord) => {
     const clean = customCodeInput.trim().toUpperCase();
     if (!clean) return;
-    const duplicate = students.find(
-      (st) => st.id !== student.id && st.activationCode.toUpperCase() === clean
-    );
-    if (duplicate) {
-      setBannerError(`Activation code "${clean}" is already assigned to ${duplicate.rollNumber}. Choose a unique code.`);
-      return;
-    }
     setBusyAction(true);
     setBannerError('');
     setBannerSuccess('');
@@ -590,22 +656,22 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
       });
       setEditingCodeStudentId(null);
       setCustomCodeInput('');
-      setBannerSuccess(`Updated activation code for ${student.rollNumber} to ${clean}.`);
+      setBannerSuccess(`Updated Demo PIN for ${student.rollNumber} to ${clean}.`);
       await refreshAll();
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Could not assign activation code.');
+      setBannerError(err instanceof Error ? err.message : 'Could not assign Demo PIN.');
     } finally {
       setBusyAction(false);
     }
   };
 
   const handleCopyStudentCredentials = async (student: StudentRecord) => {
-    const text = `Roll Number: ${student.rollNumber} | Activation Code: ${student.activationCode}`;
+    const text = `Roll Number: ${student.rollNumber} | Demo PIN: ${student.activationCode}`;
     try {
       await navigator.clipboard.writeText(text);
-      setBannerSuccess(`Copied credentials for ${student.rollNumber} (${student.activationCode}).`);
+      setBannerSuccess(`Copied Demo Login for ${student.rollNumber} (PIN: ${student.activationCode}).`);
     } catch {
-      setBannerSuccess(`Credentials for ${student.rollNumber}: Activation Code ${student.activationCode}`);
+      setBannerSuccess(`Demo Login for ${student.rollNumber}: Demo PIN ${student.activationCode}`);
     }
   };
 
@@ -687,7 +753,8 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
     { id: 'return_book', label: 'Return Book', icon: CheckCircle2 },
     { id: 'borrowed_books', label: 'Borrowed Books', icon: BookOpen },
     { id: 'overdue_books', label: 'Overdue Books', icon: AlertTriangle },
-    { id: 'students', label: 'Student Records', icon: Users },
+    { id: 'students', label: 'Student Records & PINs', icon: Users },
+    { id: 'announcements', label: 'Announcements', icon: Megaphone },
     { id: 'admin_management', label: 'Admin Management', icon: Shield, superOnly: true },
     { id: 'activity_history', label: 'Activity History', icon: Activity },
   ];
@@ -1138,20 +1205,54 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                 <div className="divide-y divide-[#B7A78C]/30">
                   {departments.map((d) => (
                     <div key={d.id} className="p-4 flex items-center justify-between gap-4">
-                      <div>
+                      <div className="min-w-0">
                         <p className="text-sm font-semibold text-[#343A25]">
                           {d.order}. {d.name}
                         </p>
                         <p className="text-xs text-[#5C5142]">{d.description}</p>
                       </div>
-                      <span className="font-mono-code text-xs text-[#343A25] shrink-0">{d.code}</span>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono-code text-xs text-[#343A25]">{d.code}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingDept(d);
+                            setDeptOrder(d.order);
+                            setDeptName(d.name);
+                            setDeptCode(d.code);
+                            setDeptDesc(d.description || '');
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#343A25] hover:underline"
+                        >
+                          <Pencil className="w-3 h-3" /> Edit
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
               </div>
 
               <form onSubmit={handleSaveDepartment} className="lg:col-span-5 bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-6 space-y-4 h-fit shadow-sm">
-                <h3 className="font-display text-sm font-semibold text-[#343A25]">Add Department</h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-semibold text-[#343A25]">
+                    {editingDept ? `Edit Department: ${editingDept.code}` : 'Add Department'}
+                  </h3>
+                  {editingDept && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingDept(null);
+                        setDeptName('');
+                        setDeptCode('');
+                        setDeptDesc('');
+                        setDeptOrder(departments.length + 1);
+                      }}
+                      className="text-xs text-[#5C5142] hover:text-[#343A25]"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
                 <div>
                   <label className="block text-xs font-medium text-[#343A25] mb-1">Display Order</label>
                   <input
@@ -1196,7 +1297,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                   disabled={busyAction}
                   className="w-full py-2.5 text-xs font-medium bg-[#343A25] text-[#EDE3D2] rounded-xl hover:bg-[#232818]"
                 >
-                  Save Department
+                  {editingDept ? 'Update Department' : 'Save Department'}
                 </button>
               </form>
             </div>
@@ -1218,6 +1319,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                         <th className="py-3 px-4 font-medium">Department</th>
                         <th className="py-3 px-4 font-medium">Shelves</th>
                         <th className="py-3 px-4 font-medium">Notes</th>
+                        <th className="py-3 px-4 font-medium text-right">Edit</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#B7A78C]/30">
@@ -1229,6 +1331,21 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                           <td className="py-3 px-4 text-[#5C5142]">
                             {r.notes || (r.isSampleData ? 'DEMO / SAMPLE DATA' : 'Verified')}
                           </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingRack(r);
+                                setRackCode(r.rackCode);
+                                setRackDeptId(r.departmentId);
+                                setRackShelvesText(r.shelves.join(', '));
+                                setRackNotes(r.notes || '');
+                              }}
+                              className="inline-flex items-center gap-1 text-[#343A25] font-medium hover:underline"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -1236,7 +1353,25 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                 </div>
 
                 <form onSubmit={handleSaveRack} className="lg:col-span-5 bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-6 space-y-4 h-fit shadow-sm">
-                  <h3 className="font-display text-sm font-semibold text-[#343A25]">Configure New Rack</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-semibold text-[#343A25]">
+                      {editingRack ? `Edit Rack: ${editingRack.rackCode}` : 'Configure New Rack'}
+                    </h3>
+                    {editingRack && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingRack(null);
+                          setRackCode('');
+                          setRackShelvesText('S1, S2, S3, S4');
+                          setRackNotes('');
+                        }}
+                        className="text-xs text-[#5C5142] hover:text-[#343A25]"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                   <div>
                     <label className="block text-xs font-medium text-[#343A25] mb-1">Rack Code</label>
                     <input
@@ -1285,7 +1420,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                     disabled={busyAction}
                     className="w-full py-2.5 text-xs font-medium bg-[#343A25] text-[#EDE3D2] rounded-xl hover:bg-[#232818]"
                   >
-                    Save Rack Configuration
+                    {editingRack ? 'Update Rack Configuration' : 'Save Rack Configuration'}
                   </button>
                 </form>
               </div>
@@ -1605,7 +1740,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
             <div className="space-y-6">
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <form onSubmit={handleAddSingleStudent} className="bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-6 space-y-4 shadow-sm">
-                  <h3 className="font-display text-sm font-semibold text-[#343A25]">Pre-Authorize Single Student</h3>
+                  <h3 className="font-display text-sm font-semibold text-[#343A25]">Register Student &amp; Demo PIN</h3>
                   <div className="grid grid-cols-2 gap-3">
                     <input
                       type="text"
@@ -1642,19 +1777,28 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                       className="px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
                     />
                   </div>
-                  <input
-                    type="email"
-                    value={newStuEmail}
-                    onChange={(e) => setNewStuEmail(e.target.value)}
-                    placeholder="College Email (optional)"
-                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
-                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="email"
+                      value={newStuEmail}
+                      onChange={(e) => setNewStuEmail(e.target.value)}
+                      placeholder="College Email (optional)"
+                      className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
+                    />
+                    <input
+                      type="text"
+                      value={newStuCustomPin}
+                      onChange={(e) => setNewStuCustomPin(e.target.value)}
+                      placeholder="Custom Demo PIN (optional)"
+                      className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl font-mono-code uppercase"
+                    />
+                  </div>
                   <button
                     type="submit"
                     disabled={busyAction}
                     className="px-4 py-2 text-xs font-medium bg-[#343A25] text-[#EDE3D2] rounded-xl hover:bg-[#232818]"
                   >
-                    Pre-Authorize Student
+                    Register Student &amp; Assign Demo PIN
                   </button>
                 </form>
 
@@ -1716,13 +1860,13 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                   </p>
                 </div>
                 <div className="bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-4 shadow-sm">
-                  <p className="text-xs text-[#5C5142]">Activated Accounts</p>
+                  <p className="text-xs text-[#5C5142]">Demo Sign-Ins Completed</p>
                   <p className="font-display text-2xl font-semibold text-[#343A25] mt-1">
                     {studentActivationStats.activated}
                   </p>
                 </div>
                 <div className="bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-4 shadow-sm">
-                  <p className="text-xs text-[#5C5142]">Pending Activation</p>
+                  <p className="text-xs text-[#5C5142]">Ready for Demo Login</p>
                   <p className="font-display text-2xl font-semibold text-[#8C5B2D] mt-1">
                     {studentActivationStats.pending}
                   </p>
@@ -1738,7 +1882,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                     setStudentQuery(e.target.value);
                     setStudentPage(0);
                   }}
-                  placeholder="Search roll number (e.g. N&D25-05, TAM24-01), name, or activation code..."
+                  placeholder="Search roll number (e.g. N&D25-05, TAM24-01), name, or Demo PIN..."
                   className="flex-1 px-3.5 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
                 />
                 <select
@@ -1772,7 +1916,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                   <option value="26">Batch 2026 (26)</option>
                 </select>
                 <select
-                  aria-label="Filter students by activation status"
+                  aria-label="Filter students by demo login status"
                   value={studentStatusFilter}
                   onChange={(e) => {
                     setStudentStatusFilter(e.target.value as 'all' | 'pending' | 'activated');
@@ -1781,8 +1925,8 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                   className="px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl text-[#343A25]"
                 >
                   <option value="all">All Statuses</option>
-                  <option value="pending">Pending Activation</option>
-                  <option value="activated">Activated</option>
+                  <option value="pending">Never Logged In</option>
+                  <option value="activated">Active Session Claimed</option>
                 </select>
               </div>
 
@@ -1795,10 +1939,10 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                         <th className="py-3 px-4 font-medium">Student Name</th>
                         <th className="py-3 px-4 font-medium">Department</th>
                         <th className="py-3 px-4 font-medium">Batch</th>
-                        <th className="py-3 px-4 font-medium">Activation Code (Admin Only)</th>
-                        <th className="py-3 px-4 font-medium">Account Status</th>
+                        <th className="py-3 px-4 font-medium">Demo PIN (Admin Only)</th>
+                        <th className="py-3 px-4 font-medium">Status</th>
                         <th className="py-3 px-4 font-medium">Borrows</th>
-                        <th className="py-3 px-4 font-medium text-right">Code Management</th>
+                        <th className="py-3 px-4 font-medium text-right">Demo PIN Controls</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#B7A78C]/30 tabular-nums">
@@ -1821,7 +1965,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                                   type="text"
                                   value={customCodeInput}
                                   onChange={(e) => setCustomCodeInput(e.target.value)}
-                                  placeholder="NEW-CODE"
+                                  placeholder="NEW-PIN"
                                   className="w-28 px-2 py-1 text-xs font-mono-code uppercase bg-[#EDE3D2] border border-[#343A25] rounded-lg"
                                 />
                                 <button
@@ -1851,7 +1995,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                                 <button
                                   type="button"
                                   onClick={() => void handleCopyStudentCredentials(s)}
-                                  title="Copy Roll Number & Activation Code"
+                                  title="Copy Roll Number & Demo PIN"
                                   className="p-1 text-[#5C5142] hover:text-[#343A25]"
                                 >
                                   <Copy className="w-3.5 h-3.5" />
@@ -1861,40 +2005,16 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                           </td>
                           <td className="py-3 px-4 font-medium whitespace-nowrap">
                             {s.activated ? (
-                              <span className="text-[#343A25]">Activated</span>
+                              <span className="text-[#343A25]">Claimed</span>
                             ) : (
-                              <span className="text-[#8C5B2D]">Pending Activation</span>
+                              <span className="text-[#8C5B2D]">Ready</span>
                             )}
                           </td>
                           <td className="py-3 px-4 font-mono-code whitespace-nowrap">
                             {s.activeBorrowCount} / {settings.maxBorrowLimitPerStudent}
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
-                            {!s.activated ? (
-                              <div className="inline-flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  disabled={busyAction}
-                                  onClick={() => void handleRegenerateStudentCode(s, false)}
-                                  className="inline-flex items-center gap-1 text-[#343A25] font-medium hover:underline"
-                                >
-                                  <RefreshCw className="w-3 h-3" />
-                                  New Code
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={busyAction}
-                                  onClick={() => {
-                                    setEditingCodeStudentId(s.id);
-                                    setCustomCodeInput(s.activationCode);
-                                  }}
-                                  className="inline-flex items-center gap-1 text-[#5C5142] font-medium hover:text-[#343A25] hover:underline"
-                                >
-                                  <KeyRound className="w-3 h-3" />
-                                  Assign
-                                </button>
-                              </div>
-                            ) : confirmResetStudentId === s.id ? (
+                            {confirmResetStudentId === s.id ? (
                               <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
@@ -1913,14 +2033,39 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                                 </button>
                               </div>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={busyAction}
-                                onClick={() => setConfirmResetStudentId(s.id)}
-                                className="text-[#8C5B2D] font-medium hover:underline"
-                              >
-                                Reset &amp; Reissue
-                              </button>
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => void handleRegenerateStudentCode(s, false)}
+                                  className="inline-flex items-center gap-1 text-[#343A25] font-medium hover:underline"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  New PIN
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => {
+                                    setEditingCodeStudentId(s.id);
+                                    setCustomCodeInput(s.activationCode);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[#5C5142] font-medium hover:text-[#343A25] hover:underline"
+                                >
+                                  <KeyRound className="w-3 h-3" />
+                                  Set PIN
+                                </button>
+                                {s.activated && (
+                                  <button
+                                    type="button"
+                                    disabled={busyAction}
+                                    onClick={() => setConfirmResetStudentId(s.id)}
+                                    className="text-[#8C5B2D] font-medium hover:underline"
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </td>
                         </tr>
@@ -1955,6 +2100,149 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* 10B. LIBRARY ANNOUNCEMENTS */}
+          {section === 'announcements' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7 space-y-3">
+                {announcements.length === 0 ? (
+                  <div className="bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-8 text-center text-sm text-[#5C5142]">
+                    No library announcements posted yet. Use the form on the right to publish a notice for students.
+                  </div>
+                ) : (
+                  announcements.map((ann) => (
+                    <div
+                      key={ann.id}
+                      className="bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-5 space-y-2 shadow-sm"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C5142]">
+                        <span className="uppercase tracking-wider font-semibold text-[#343A25]">
+                          {ann.pinned ? 'Pinned · ' : ''}{ann.category.replace('_', ' ')} · {ann.active ? 'Visible' : 'Hidden'}
+                        </span>
+                        {ann.isSampleData && <span>DEMO / SAMPLE DATA</span>}
+                      </div>
+                      <h3 className="font-display text-base font-semibold text-[#343A25]">{ann.title}</h3>
+                      <p className="text-xs text-[#5C5142] leading-relaxed">{ann.message}</p>
+                      <div className="pt-2 border-t border-[#B7A78C]/40 flex items-center justify-between text-xs">
+                        <span className="text-[#5C5142]">By {ann.createdByName}</span>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingAnn(ann);
+                              setAnnTitle(ann.title);
+                              setAnnMessage(ann.message);
+                              setAnnCategory(ann.category);
+                              setAnnPinned(ann.pinned);
+                              setAnnActive(ann.active);
+                            }}
+                            className="inline-flex items-center gap-1 text-[#343A25] font-medium hover:underline"
+                          >
+                            <Pencil className="w-3 h-3" /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (window.confirm(`Delete announcement "${ann.title}"?`)) {
+                                void deleteAnnouncement(ann, actor).then(refreshAll);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-[#8A3B2B] font-medium hover:underline"
+                          >
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <form onSubmit={handleSaveAnnouncement} className="lg:col-span-5 bg-[#F5EFE4]/90 border border-[#B7A78C]/60 rounded-2xl p-6 space-y-4 h-fit shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-semibold text-[#343A25]">
+                    {editingAnn ? 'Edit Announcement' : 'Publish Library Announcement'}
+                  </h3>
+                  {editingAnn && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAnn(null);
+                        setAnnTitle('');
+                        setAnnMessage('');
+                        setAnnCategory('general');
+                        setAnnPinned(false);
+                        setAnnActive(true);
+                      }}
+                      className="text-xs text-[#5C5142] hover:text-[#343A25]"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1">Notice Title *</label>
+                  <input
+                    type="text"
+                    value={annTitle}
+                    onChange={(e) => setAnnTitle(e.target.value)}
+                    placeholder="e.g. Exam Week Extended Hours"
+                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1">Category</label>
+                  <select
+                    value={annCategory}
+                    onChange={(e) => setAnnCategory(e.target.value as AnnouncementCategory)}
+                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
+                  >
+                    <option value="general">General Notice</option>
+                    <option value="schedule">Library Timings / Schedule</option>
+                    <option value="exam">Exam / Reference Desk</option>
+                    <option value="new_arrivals">New Book Arrivals</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#343A25] mb-1">Message *</label>
+                  <textarea
+                    rows={4}
+                    value={annMessage}
+                    onChange={(e) => setAnnMessage(e.target.value)}
+                    placeholder="Share important dates, shelf updates, or reading room notices..."
+                    className="w-full px-3 py-2 text-xs bg-[#EDE3D2]/60 border border-[#B7A78C] rounded-xl"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-4 text-xs text-[#343A25]">
+                  <label className="inline-flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={annPinned}
+                      onChange={(e) => setAnnPinned(e.target.checked)}
+                      className="accent-[#343A25]"
+                    />
+                    Pin to top
+                  </label>
+                  <label className="inline-flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={annActive}
+                      onChange={(e) => setAnnActive(e.target.checked)}
+                      className="accent-[#343A25]"
+                    />
+                    Visible to students
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  disabled={busyAction}
+                  className="w-full py-2.5 text-xs font-medium bg-[#343A25] text-[#EDE3D2] rounded-xl hover:bg-[#232818]"
+                >
+                  {editingAnn ? 'Update Announcement' : 'Publish Announcement'}
+                </button>
+              </form>
             </div>
           )}
 
@@ -2115,7 +2403,7 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                             {entry.status === 'active' ? 'Active' : 'Disabled'}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {entry.status === 'active' ? (
                             <button
                               type="button"
@@ -2139,6 +2427,25 @@ export function AdminDashboard({ session }: AdminDashboardProps) {
                               Reactivate
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `Reset Google UID binding for ${entry.name} (${entry.email}) so they can recover sign-in?`
+                                )
+                              ) {
+                                void recoverAdminDirectoryUid(entry, actor).then(() => {
+                                  setBannerSuccess(`Recovered admin binding for ${entry.email}. They can sign in with Google now.`);
+                                  return refreshAll();
+                                });
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-[#5C5142] font-medium hover:text-[#343A25] hover:underline"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Recover UID
+                          </button>
                         </td>
                       </tr>
                     ))}

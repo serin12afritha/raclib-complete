@@ -68,12 +68,13 @@ export interface StudentRecord {
   departmentName: string;
   admissionYear?: string;
   serialNumber?: string;
-  authEmail: string;
+  authEmail?: string;
   collegeEmail?: string;
   year?: string;
   activationCode: string;
   activated: boolean;
   uid: string;
+  sessionProof?: string;
   passwordHash?: string;
   activeBorrowCount: number;
   activeBorrowId?: string;
@@ -207,4 +208,20 @@ export interface ReminderAlert {
   kind: 'due_soon' | 'due_today' | 'overdue';
   daysRemaining: number;
   message: string;
+}
+
+export type AnnouncementCategory = 'general' | 'schedule' | 'exam' | 'new_arrivals';
+
+export interface Announcement {
+  id: string;
+  title: string;
+  message: string;
+  category: AnnouncementCategory;
+  pinned: boolean;
+  active: boolean;
+  createdByName: string;
+  createdByEmail: string;
+  isSampleData: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
 }
